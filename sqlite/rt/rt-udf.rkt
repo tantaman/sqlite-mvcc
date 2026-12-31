@@ -104,6 +104,13 @@
   rt-db-engine-snapshot-delete!
   rt-db-engine-snapshot-list
   rt-db-engine-diff
+  rt-db-engine-pin-current-root!
+  rt-db-root-pin-txid
+  rt-db-root-pin-lineage
+  rt-db-root-pin-release!
+  rt-db-engine-diff-pins
+  rt-db-conn-open-pinned!
+  rt-db-tx-diff-watched
   rt-db-engine-sweep-objects!
   rt-db-conn-open!
   rt-db-conn-close!
@@ -1090,6 +1097,220 @@
               (with-view ([eng sdb -> engine])
                 (br-engine-diff! eng a-ref-kind as al b-ref-kind bs bl
                                  flags cb user-data out-stats))))))))
+
+;; --- Pinned-Root MVCC Diff & Snapshot Read API (Delta-over-MVCC IVM) ---
+
+(define-fn (rt-db-engine-pin-current-root! [eh : u64] [out-pin : (Ptr u8)]) -> i32
+  (when (or (= eh 0) (rt-ptr-null? out-pin)) (return RT_DB_MISUSE))
+  (rt-write-ptr-ptr! out-pin (rt-null-ptr))
+  (var [sdb-opt : OptSharedDb (SdbNone)])
+  (let-view ([(xs xn) (rt-handle-view #:types (RtDbEngine) eh)])
+    (when (> xn 0)
+      (let-view ([de (slice-at xs 0)])
+        (set! sdb-opt (SdbSome (rt-sdb-retain (field de sdb)))))))
+  (match sdb-opt
+    [(SdbNone) RT_DB_MISUSE]
+    [(SdbSome sdb-sh)
+     (var [cached-cat : OptCatalogSnap (CatNone)])
+     (var [cached-gen : u64 0])
+     (var [stripe : u8 0])
+     (var [cat-opt : OptCatalogSnap (CatNone)])
+     (let ([tx-opt (let-view ([sdb (shared-deref sdb-sh)])
+                     (when (field sdb is-cow)
+                       (rt-sdb-sync-cow-if-needed! sdb))
+                     (rt-begin-catalog-tx-slot! sdb cached-cat cached-gen #t stripe cat-opt))])
+       (if (box-empty? tx-opt)
+           (begin
+             (rt-sdb-release! sdb-sh)
+             RT_DB_CONFLICT)
+           (match cat-opt
+             [(CatNone)
+              (var [tx-tmp : (OptionalBox TxState) tx-opt])
+              (let-view ([sdb (shared-deref sdb-sh)])
+                (rt-engine-tx-free! sdb tx-tmp stripe))
+              (rt-sdb-release! sdb-sh)
+              RT_DB_ERROR]
+             [(CatSome cat)
+              (let ([ph (rt-handle-alloc (RtRootPin eh sdb-sh tx-opt stripe cat))])
+                (rt-write-ptr-ptr! out-pin (rt-handle-to-ptr ph))
+                RT_DB_OK)])))]))
+
+(define-fn (rt-db-root-pin-txid [ph : u64]) -> u64
+  (when (= ph 0) (return 0))
+  (let-view ([(xs xn) (rt-handle-view #:types (RtRootPin) ph)])
+    (if (= xn 0)
+        0
+        (let-view ([p (slice-at xs 0)])
+          (with-view ([tb p -> tx])
+            (let-view ([(ts tn) (optional-box-view tb)])
+              (if (= tn 0)
+                  0
+                  (let-view ([t (slice-at ts 0)])
+                    (with-view ([sn t -> snapshot])
+                      (db-root-commit-seq sn))))))))))
+
+(define-fn (rt-db-root-pin-lineage [ph : u64]) -> u64
+  (when (= ph 0) (return 0))
+  (let-view ([(xs xn) (rt-handle-view #:types (RtRootPin) ph)])
+    (if (= xn 0)
+        0
+        (let-view ([p (slice-at xs 0)])
+          (with-view ([tb p -> tx])
+            (let-view ([(ts tn) (optional-box-view tb)])
+              (if (= tn 0)
+                  0
+                  (let-view ([t (slice-at ts 0)])
+                    (with-view ([sn t -> snapshot])
+                      (db-root-lineage sn))))))))))
+
+(define-fn (rt-db-root-pin-release! [ph : u64]) -> Unit
+  (when (= ph 0) (return))
+  (var [sdb-opt : OptSharedDb (SdbNone)])
+  (let-view ([(xs xn) (rt-handle-mut-view #:types (RtRootPin) ph)])
+    (when (> xn 0)
+      (let-view #:mut ([p (slice-at xs 0)])
+        (let ([st (field p stripe)]
+              [s-sh (shared-clone (field p sdb))])
+          (with-view #:mut ([tb p -> tx])
+            (let-view ([sdb (shared-deref s-sh)])
+              (rt-engine-tx-free! sdb tb st)))
+          (set! sdb-opt (SdbSome s-sh))))))
+  (rt-handle-free! #:types (RtRootPin) ph)
+  (match sdb-opt
+    [(SdbSome sdb-sh) (rt-sdb-release! sdb-sh)]
+    [(SdbNone) (void)]))
+
+(define-fn (rt-db-engine-diff-pins [eh : u64]
+                                   [pa : u64] [pb : u64]
+                                   [flags : i32]
+                                   [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
+                                   [user-data : (Ptr u8)]
+                                   [out-stats : (Ptr u8)]) -> i32
+  (when (or (= eh 0) (= pa 0) (= pb 0)) (return RT_DB_MISUSE))
+  (var [ra-opt : OptDbRoot (NoDbRoot)])
+  (var [rb-opt : OptDbRoot (NoDbRoot)])
+  (let-view ([(xs xn) (rt-handle-view #:types (RtRootPin) pa)])
+    (when (> xn 0)
+      (let-view ([p (slice-at xs 0)])
+        (when (= (field p engine-handle) eh)
+          (with-view ([tb p -> tx])
+            (let-view ([(ts tn) (optional-box-view tb)])
+              (when (> tn 0)
+                (let-view ([t (slice-at ts 0)])
+                  (with-view ([sn t -> snapshot])
+                    (set! ra-opt (SomeDbRoot (shared-clone sn))))))))))))
+  (let-view ([(xs xn) (rt-handle-view #:types (RtRootPin) pb)])
+    (when (> xn 0)
+      (let-view ([p (slice-at xs 0)])
+        (when (= (field p engine-handle) eh)
+          (with-view ([tb p -> tx])
+            (let-view ([(ts tn) (optional-box-view tb)])
+              (when (> tn 0)
+                (let-view ([t (slice-at ts 0)])
+                  (with-view ([sn t -> snapshot])
+                    (set! rb-opt (SomeDbRoot (shared-clone sn))))))))))))
+  (match ra-opt
+    [(NoDbRoot) RT_DB_MISUSE]
+    [(SomeDbRoot ra)
+     (match rb-opt
+       [(NoDbRoot) RT_DB_MISUSE]
+       [(SomeDbRoot rb)
+        (let-view ([(xs xn) (rt-handle-view #:types (RtDbEngine) eh)])
+          (if (= xn 0)
+              RT_DB_MISUSE
+              (let-view ([de (slice-at xs 0)] [sdb (shared-deref (field de sdb))])
+                (with-view ([eng sdb -> engine])
+                  (br-engine-diff-roots! eng ra rb flags cb user-data out-stats)))))])]))
+
+(define-fn (rt-db-conn-open-pinned! [eh : u64]
+                                    [worker-ptr : (Ptr u8)]
+                                    [ph : u64]
+                                    [out-conn : (Ptr u8)]) -> i32
+  (when (or (= eh 0) (= ph 0) (rt-ptr-null? out-conn)) (return RT_DB_MISUSE))
+  (rt-write-ptr-ptr! out-conn (rt-null-ptr))
+  (var [sdb-opt : OptSharedDb (SdbNone)])
+  (var [oflags : i32 0])
+  (let-view ([(xs xn) (rt-handle-view #:types (RtDbEngine) eh)])
+    (when (> xn 0)
+      (let-view ([de (slice-at xs 0)])
+        (set! sdb-opt (SdbSome (rt-sdb-retain (field de sdb))))
+        (set! oflags (field de open-flags)))))
+  (var [snap-opt : OptDbRoot (NoDbRoot)])
+  (var [cat-opt  : OptCatalogSnap (CatNone)])
+  (let-view ([(xs xn) (rt-handle-view #:types (RtRootPin) ph)])
+    (when (> xn 0)
+      (let-view ([p (slice-at xs 0)])
+        (when (= (field p engine-handle) eh)
+          (with-view ([tb p -> tx] [ct p -> cat])
+            (let-view ([(ts tn) (optional-box-view tb)])
+              (when (> tn 0)
+                (let-view ([t (slice-at ts 0)])
+                  (with-view ([sn t -> snapshot])
+                    (set! snap-opt (SomeDbRoot (shared-clone sn)))
+                    (set! cat-opt (CatSome (shared-clone ct))))))))))))
+  (match sdb-opt
+    [(SdbNone) RT_DB_MISUSE]
+    [(SdbSome sdb-sh)
+     (match snap-opt
+       [(NoDbRoot)
+        (rt-sdb-release! sdb-sh)
+        RT_DB_MISUSE]
+       [(SomeDbRoot snap)
+        (let* ([ro-flags (bitor oflags RT_SQLITE_OPEN_READONLY)]
+               [ro-tx    (let-view ([sdb (shared-deref sdb-sh)])
+                           (with-view ([eng sdb -> engine])
+                             (tx-begin-pinned-ro eng snap)))])
+          (if (not (tx-shm-pin-ok? ro-tx))
+              (begin
+                (rt-sdb-release! sdb-sh)
+                RT_DB_CONFLICT)
+              (begin
+                (var [st : u8 0])
+                (let-view ([sdb (shared-deref sdb-sh)])
+                  (rt-sdb-snap-inc! sdb st))
+                (let ([dbh (rt-conn-alloc-handle! sdb-sh ro-flags)])
+                  (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
+                    (when (> xn 0)
+                      (let-view #:mut ([db (slice-at xs 0)])
+                        (set-field! db tx (box-present ro-tx))
+                        (set-field! db tx-stripe st)
+                        (rt-db-set-tx-cat! db cat-opt))))
+                  (let ([ch (rt-handle-alloc (RtDbConn dbh eh worker-ptr))])
+                    (rt-write-ptr-ptr! out-conn (rt-handle-to-ptr ch))
+                    RT_DB_OK)))))])]))
+
+(define-fn (rt-db-tx-diff-watched [ch : u64]
+                                  [table-names : (Ptr u8)]
+                                  [table-count : u64]
+                                  [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
+                                  [user-data : (Ptr u8)]
+                                  [out-stats : (Ptr u8)]) -> i32
+  (when (= ch 0) (return RT_DB_MISUSE))
+  (var [dbh : u64 0])
+  (let-view ([(xs xn) (rt-handle-view #:types (RtDbConn) ch)])
+    (when (> xn 0)
+      (let-view ([c (slice-at xs 0)]) (set! dbh (field c db-handle)))))
+  (when (= dbh 0) (return RT_DB_MISUSE))
+  (let ([watched (vec-new #:types (Bytes))])
+    (when (and (> table-count 0) (not (rt-ptr-null? table-names)))
+      (loop ([i : u64 0]) #:invariant (<= i table-count)
+        (when (< i table-count)
+          (let ([p (rt-read-ptr-ptr (rt-ptr-add table-names (* i 8)))])
+            (when (not (rt-ptr-null? p))
+              (let-view ([(s n) (rt-cstr-view p)])
+                (when (> n 0)
+                  (vec-push! watched (bytes-from-slice s n))))))
+          (recur (+ i 1)))))
+    (let-view ([(xs xn) (rt-handle-mut-view #:types (RtConn) dbh)])
+      (if (= xn 0)
+          RT_DB_MISUSE
+          (let-view #:mut ([db (slice-at xs 0)])
+            (with-view #:mut ([t db -> tx])
+              (let-view ([(ts tn) (optional-box-mut-view t)])
+                (if (= tn 0)
+                    RT_DB_MISUSE
+                    (let-view #:mut ([tx (slice-at ts 0)])
+                      (br-tx-diff-watched! tx watched cb user-data out-stats))))))))))
 
 (define-fn (rt-db-engine-sweep-objects! [eh : u64] [grace-ttl-ms : i64]
                                         [out-stats : (Ptr u8)]) -> i32

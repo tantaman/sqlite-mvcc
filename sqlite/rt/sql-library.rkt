@@ -6,9 +6,9 @@
 ;; Migrated from `sqlite/engine/library.brk` into `#lang bedrock` using
 ;; `define-static`, `define-enum`, `switch`, and safe `Bytes` / `Slice` operations.
 
-(require (for-syntax racket/base)
-         bedrock/unsafe
+(require bedrock/unsafe
          bedrock/std/vec
+         bedrock/std/bytes-sugar
          "../common/bytes.rkt"
          "../common/decimal.rkt"
          "../sql-core/sql-buffer.rkt"
@@ -37,13 +37,8 @@
          sql-lib-dbcfg-bit
          sql-lib-fk-action-str)
 
-(define-syntax (define-cstr stx)
-  (syntax-case stx ()
-    [(_ name str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [all (append bs '(0))]
-            [n (length all)])
-       (datum->syntax stx `(define-const ,(syntax-e #'name) : (Array u8 ,n) (array-make ,@all)) stx))]))
+(define-syntax-rule (cstr-lit str)
+  (let-view ([s (slice-lit str)]) (unsafe (slice-as-ptr s))))
 
 (define-enum LibRc : i32
   [LIB_OK    0]
@@ -59,20 +54,6 @@
 
 (define-static G_URI_ENABLED          : AtomicU64 0)
 (define-static G_SHARED_CACHE_ENABLED : AtomicU64 0)
-
-(define-cstr CSTR_LIBVERSION "3.51.0")
-(define-cstr CSTR_SOURCEID   "3.51.0-mvcc-bedrock (2026-12-11)")
-(define-cstr CSTR_OPT_0      "ENABLE_COLUMN_METADATA")
-(define-cstr CSTR_OPT_1      "ENABLE_JSON1")
-(define-cstr CSTR_OPT_2      "ENABLE_MATH_FUNCTIONS")
-(define-cstr CSTR_OPT_3      "MAX_ATTACHED=10")
-(define-cstr CSTR_OPT_4      "OMIT_LOAD_EXTENSION")
-(define-cstr CSTR_OPT_5      "THREADSAFE=2")
-(define-cstr CSTR_SQLITE_PFX "SQLITE_")
-(define-cstr CSTR_NULL_PAR   "(null)")
-(define-cstr CSTR_NULL_SQL   "NULL")
-(define-cstr CSTR_NULL_BARE  "(NULL)")
-(define-cstr CSTR_PCT_D      "%d")
 
 (define-struct LibTimespec #:layout c
   [tv-sec  : i64]
@@ -144,27 +125,25 @@
     [else LIB_ERROR]))
 
 (define-fn (sql-lib-version) -> (Ptr u8)
-  (let-view ([s (array-slice CSTR_LIBVERSION)])
-    (unsafe (slice-as-ptr s))))
+  (cstr-lit "3.51.0\0"))
 
 (define-fn (sql-lib-version-number) -> i32
   3051000)
 
 (define-fn (sql-lib-sourceid) -> (Ptr u8)
-  (let-view ([s (array-slice CSTR_SOURCEID)])
-    (unsafe (slice-as-ptr s))))
+  (cstr-lit "3.51.0-mvcc-bedrock (2026-12-11)\0"))
 
 (define-fn (sql-lib-threadsafe) -> i32
   2)
 
 (define-fn (sql-lib-compileoption-get [n : i32]) -> (Ptr u8)
   (switch n
-    [0 (let-view ([s (array-slice CSTR_OPT_0)]) (unsafe (slice-as-ptr s)))]
-    [1 (let-view ([s (array-slice CSTR_OPT_1)]) (unsafe (slice-as-ptr s)))]
-    [2 (let-view ([s (array-slice CSTR_OPT_2)]) (unsafe (slice-as-ptr s)))]
-    [3 (let-view ([s (array-slice CSTR_OPT_3)]) (unsafe (slice-as-ptr s)))]
-    [4 (let-view ([s (array-slice CSTR_OPT_4)]) (unsafe (slice-as-ptr s)))]
-    [5 (let-view ([s (array-slice CSTR_OPT_5)]) (unsafe (slice-as-ptr s)))]
+    [0 (cstr-lit "ENABLE_COLUMN_METADATA\0")]
+    [1 (cstr-lit "ENABLE_JSON1\0")]
+    [2 (cstr-lit "ENABLE_MATH_FUNCTIONS\0")]
+    [3 (cstr-lit "MAX_ATTACHED=10\0")]
+    [4 (cstr-lit "OMIT_LOAD_EXTENSION\0")]
+    [5 (cstr-lit "THREADSAFE=2\0")]
     [else (unsafe (null-ptr u8))]))
 
 (define-fn (opt-matches? [opt : (Ref (Slice u8 olen))] [olen : u64]
@@ -184,25 +163,18 @@
            [raw-s (slice-from-raw-parts zOptName raw-len)]
            [has-pfx (and (>= raw-len 7)
                          (let-view ([pfx (sub-slice raw-s 0 7)]
-                                    [lit (array-slice CSTR_SQLITE_PFX)])
-                           (let-view ([lit7 (sub-slice lit 0 7)])
-                             (= (slice-cmp-nocase pfx lit7 7) 0))))]
+                                    [lit (slice-lit "SQLITE_")])
+                           (= (slice-cmp-nocase pfx lit 7) 0)))]
            [skip : u64 (if has-pfx 7 0)]
            [qlen (- raw-len skip)])
       (when (or (> skip raw-len) (= qlen 0)) (return 0))
       (let-view ([q (sub-slice raw-s skip qlen)])
-        (if (or (let-view ([o (array-slice CSTR_OPT_0)])
-                  (let-view ([o0 (sub-slice o 0 22)]) (opt-matches? o0 22 q qlen)))
-                (let-view ([o (array-slice CSTR_OPT_1)])
-                  (let-view ([o1 (sub-slice o 0 12)]) (opt-matches? o1 12 q qlen)))
-                (let-view ([o (array-slice CSTR_OPT_2)])
-                  (let-view ([o2 (sub-slice o 0 21)]) (opt-matches? o2 21 q qlen)))
-                (let-view ([o (array-slice CSTR_OPT_3)])
-                  (let-view ([o3 (sub-slice o 0 15)]) (opt-matches? o3 15 q qlen)))
-                (let-view ([o (array-slice CSTR_OPT_4)])
-                  (let-view ([o4 (sub-slice o 0 19)]) (opt-matches? o4 19 q qlen)))
-                (let-view ([o (array-slice CSTR_OPT_5)])
-                  (let-view ([o5 (sub-slice o 0 12)]) (opt-matches? o5 12 q qlen))))
+        (if (or (let-view ([(o on) (slice-lit "ENABLE_COLUMN_METADATA")]) (opt-matches? o on q qlen))
+                (let-view ([(o on) (slice-lit "ENABLE_JSON1")])           (opt-matches? o on q qlen))
+                (let-view ([(o on) (slice-lit "ENABLE_MATH_FUNCTIONS")])  (opt-matches? o on q qlen))
+                (let-view ([(o on) (slice-lit "MAX_ATTACHED=10")])        (opt-matches? o on q qlen))
+                (let-view ([(o on) (slice-lit "OMIT_LOAD_EXTENSION")])    (opt-matches? o on q qlen))
+                (let-view ([(o on) (slice-lit "THREADSAFE=2")])           (opt-matches? o on q qlen)))
             1
             0)))))
 
@@ -259,12 +231,8 @@
   (unsafe
     (if (ptr-null? s)
         (if wrap
-            (let-view ([lit (array-slice CSTR_NULL_SQL)])
-              (let-view ([sub (sub-slice lit 0 4)])
-                (bytes-append-slice! out sub 4)))
-            (let-view ([lit (array-slice CSTR_NULL_BARE)])
-              (let-view ([sub (sub-slice lit 0 6)])
-                (bytes-append-slice! out sub 6))))
+            (bytes-append-lit! out "NULL")
+            (bytes-append-lit! out "(NULL)"))
         (let* ([n (cstr-len s)]
                [sl (slice-from-raw-parts s n)])
           (sql-append-escaped! out sl n q wrap)))))
@@ -389,7 +357,7 @@
                                                              (if has-dyn-p dyn-p 0)
                                                              (if has-dyn-w dyn-w 0))]
                                                       [w (let-view #:mut ([sf-sl (array-slice sfmt)])
-                                                           (let-view ([pd (array-slice CSTR_PCT_D)])
+                                                           (let-view ([pd (slice-lit "%d\0")])
                                                              (os_fmt_i32 (ptr-add (slice-as-ptr sf-sl) cur)
                                                                          (- 64 cur)
                                                                          (slice-as-ptr pd)
@@ -461,7 +429,7 @@
                                 [115 ;; 's'
                                  (let* ([raw-sv (os_arg_ptr ap)]
                                         [sv (if (ptr-null? raw-sv)
-                                                (let-view ([nl (array-slice CSTR_NULL_PAR)])
+                                                (let-view ([nl (slice-lit "(null)\0")])
                                                   (slice-as-ptr nl))
                                                 raw-sv)]
                                         [need (os_fmt_str (null-ptr u8) 0 sf-ptr sv)])
@@ -522,7 +490,7 @@
       (when (and (= flen 2) (= (slice-ref fs 0) 37) (= (slice-ref fs 1) 115))
         (let* ([raw-s (os_arg_ptr ap)]
                [sp (if (ptr-null? raw-s)
-                       (let-view ([nl (array-slice CSTR_NULL_PAR)]) (slice-as-ptr nl))
+                       (let-view ([nl (slice-lit "(null)\0")]) (slice-as-ptr nl))
                        raw-s)]
                [slen (cstr-nlen sp max-out)]
                [ds (slice-from-raw-parts dst n)])
@@ -554,7 +522,7 @@
                                        [(= conv 115) ;; '%s'
                                         (let* ([raw-s (os_arg_ptr ap)]
                                                [sp (if (ptr-null? raw-s)
-                                                       (let-view ([nl (array-slice CSTR_NULL_PAR)]) (slice-as-ptr nl))
+                                                       (let-view ([nl (slice-lit "(null)\0")]) (slice-as-ptr nl))
                                                        raw-s)]
                                                [slen (cstr-len sp)])
                                           (if (> slen (- 256 u))
@@ -621,120 +589,61 @@
 ;; Error Strings, Open Error Messages, DbConfig Flag Bits & FK Action Strings
 ;; ============================================================================
 
-(define-cstr CSTR_ERR_OK             "not an error")
-(define-cstr CSTR_ERR_ERROR          "SQL logic error")
-(define-cstr CSTR_ERR_INTERNAL       "internal logic error")
-(define-cstr CSTR_ERR_PERM           "access permission denied")
-(define-cstr CSTR_ERR_ABORT          "query aborted")
-(define-cstr CSTR_ERR_ABORT_RB       "abort due to ROLLBACK")
-(define-cstr CSTR_ERR_BUSY           "database is locked")
-(define-cstr CSTR_ERR_BUSY_REC       "database is locked (recovery)")
-(define-cstr CSTR_ERR_BUSY_SNAP      "database snapshot conflict")
-(define-cstr CSTR_ERR_LOCKED         "database table is locked")
-(define-cstr CSTR_ERR_NOMEM          "out of memory")
-(define-cstr CSTR_ERR_READONLY       "attempt to write a readonly database")
-(define-cstr CSTR_ERR_READONLY_REC   "attempt to write a readonly database (recovery)")
-(define-cstr CSTR_ERR_INTERRUPT      "interrupted")
-(define-cstr CSTR_ERR_IOERR          "disk I/O error")
-(define-cstr CSTR_ERR_IOERR_READ     "disk I/O error (read)")
-(define-cstr CSTR_ERR_IOERR_SHORT    "disk I/O error (short read)")
-(define-cstr CSTR_ERR_IOERR_WRITE    "disk I/O error (write)")
-(define-cstr CSTR_ERR_IOERR_FSYNC    "disk I/O error (fsync)")
-(define-cstr CSTR_ERR_CORRUPT        "database disk image is malformed")
-(define-cstr CSTR_ERR_NOTFOUND       "unknown operation")
-(define-cstr CSTR_ERR_FULL           "database or disk is full")
-(define-cstr CSTR_ERR_CANTOPEN       "unable to open database file")
-(define-cstr CSTR_ERR_PROTOCOL       "locking protocol")
-(define-cstr CSTR_ERR_EMPTY          "empty database")
-(define-cstr CSTR_ERR_SCHEMA         "database schema has changed")
-(define-cstr CSTR_ERR_TOOBIG         "string or blob too big")
-(define-cstr CSTR_ERR_CONSTRAINT     "constraint failed")
-(define-cstr CSTR_ERR_CON_CHECK      "CHECK constraint failed")
-(define-cstr CSTR_ERR_CON_FK         "FOREIGN KEY constraint failed")
-(define-cstr CSTR_ERR_CON_NOTNULL    "NOT NULL constraint failed")
-(define-cstr CSTR_ERR_CON_PK         "PRIMARY KEY constraint failed")
-(define-cstr CSTR_ERR_CON_TRIG       "trigger constraint failed")
-(define-cstr CSTR_ERR_CON_UNIQUE     "UNIQUE constraint failed")
-(define-cstr CSTR_ERR_CON_ROWID      "ROWID constraint failed")
-(define-cstr CSTR_ERR_MISMATCH       "datatype mismatch")
-(define-cstr CSTR_ERR_MISUSE         "bad parameter or other API misuse")
-(define-cstr CSTR_ERR_NOLFS          "large file support is disabled")
-(define-cstr CSTR_ERR_AUTH           "authorization denied")
-(define-cstr CSTR_ERR_FORMAT         "format error")
-(define-cstr CSTR_ERR_RANGE          "column index out of range")
-(define-cstr CSTR_ERR_NOTADB         "file is not a database: SQLite file format is not supported (API-compatible only)")
-(define-cstr CSTR_ERR_NOTICE         "notification message")
-(define-cstr CSTR_ERR_WARNING        "warning message")
-(define-cstr CSTR_ERR_ROW            "another row available")
-(define-cstr CSTR_ERR_DONE           "no more rows available")
-(define-cstr CSTR_ERR_UNKNOWN        "unknown error")
-(define-cstr CSTR_OPEN_NOTADB        "SQLite file format is not supported (API-compatible only; dump SQL with sqlite3 and import into a new database)")
-(define-cstr CSTR_FK_CASCADE         "CASCADE")
-(define-cstr CSTR_FK_SET_NULL        "SET NULL")
-(define-cstr CSTR_FK_SET_DEFAULT     "SET DEFAULT")
-(define-cstr CSTR_FK_RESTRICT        "RESTRICT")
-(define-cstr CSTR_FK_NO_ACTION       "NO ACTION")
-
-(define-syntax (cstr-ptr stx)
-  (syntax-case stx ()
-    [(_ arr)
-     #'(let-view ([s (array-slice arr)]) (unsafe (slice-as-ptr s)))]))
-
 (define-fn (sql-lib-errstr [rc : i32]) -> (Ptr u8)
   (switch rc
-    [0    (cstr-ptr CSTR_ERR_OK)]
-    [1    (cstr-ptr CSTR_ERR_ERROR)]
-    [2    (cstr-ptr CSTR_ERR_INTERNAL)]
-    [3    (cstr-ptr CSTR_ERR_PERM)]
-    [4    (cstr-ptr CSTR_ERR_ABORT)]
-    [516  (cstr-ptr CSTR_ERR_ABORT_RB)]     ;; SQLITE_ABORT | (2 << 8)
-    [5    (cstr-ptr CSTR_ERR_BUSY)]
-    [261  (cstr-ptr CSTR_ERR_BUSY_REC)]     ;; SQLITE_BUSY | (1 << 8)
-    [517  (cstr-ptr CSTR_ERR_BUSY_SNAP)]    ;; SQLITE_BUSY | (2 << 8)
-    [6    (cstr-ptr CSTR_ERR_LOCKED)]
-    [7    (cstr-ptr CSTR_ERR_NOMEM)]
-    [8    (cstr-ptr CSTR_ERR_READONLY)]
-    [264  (cstr-ptr CSTR_ERR_READONLY_REC)] ;; SQLITE_READONLY | (1 << 8)
-    [9    (cstr-ptr CSTR_ERR_INTERRUPT)]
-    [10   (cstr-ptr CSTR_ERR_IOERR)]
-    [266  (cstr-ptr CSTR_ERR_IOERR_READ)]   ;; SQLITE_IOERR | (1 << 8)
-    [522  (cstr-ptr CSTR_ERR_IOERR_SHORT)]  ;; SQLITE_IOERR | (2 << 8)
-    [778  (cstr-ptr CSTR_ERR_IOERR_WRITE)]  ;; SQLITE_IOERR | (3 << 8)
-    [1034 (cstr-ptr CSTR_ERR_IOERR_FSYNC)]  ;; SQLITE_IOERR | (4 << 8)
-    [11   (cstr-ptr CSTR_ERR_CORRUPT)]
-    [12   (cstr-ptr CSTR_ERR_NOTFOUND)]
-    [13   (cstr-ptr CSTR_ERR_FULL)]
-    [14   (cstr-ptr CSTR_ERR_CANTOPEN)]
-    [15   (cstr-ptr CSTR_ERR_PROTOCOL)]
-    [16   (cstr-ptr CSTR_ERR_EMPTY)]
-    [17   (cstr-ptr CSTR_ERR_SCHEMA)]
-    [18   (cstr-ptr CSTR_ERR_TOOBIG)]
-    [19   (cstr-ptr CSTR_ERR_CONSTRAINT)]
-    [275  (cstr-ptr CSTR_ERR_CON_CHECK)]    ;; SQLITE_CONSTRAINT | (1 << 8)
-    [787  (cstr-ptr CSTR_ERR_CON_FK)]       ;; SQLITE_CONSTRAINT | (3 << 8)
-    [1299 (cstr-ptr CSTR_ERR_CON_NOTNULL)]  ;; SQLITE_CONSTRAINT | (5 << 8)
-    [1555 (cstr-ptr CSTR_ERR_CON_PK)]       ;; SQLITE_CONSTRAINT | (6 << 8)
-    [1811 (cstr-ptr CSTR_ERR_CON_TRIG)]     ;; SQLITE_CONSTRAINT | (7 << 8)
-    [2067 (cstr-ptr CSTR_ERR_CON_UNIQUE)]   ;; SQLITE_CONSTRAINT | (8 << 8)
-    [2579 (cstr-ptr CSTR_ERR_CON_ROWID)]    ;; SQLITE_CONSTRAINT | (10 << 8)
-    [(3091 20) (cstr-ptr CSTR_ERR_MISMATCH)] ;; SQLITE_CONSTRAINT_DATATYPE | SQLITE_MISMATCH
-    [21   (cstr-ptr CSTR_ERR_MISUSE)]
-    [22   (cstr-ptr CSTR_ERR_NOLFS)]
-    [23   (cstr-ptr CSTR_ERR_AUTH)]
-    [24   (cstr-ptr CSTR_ERR_FORMAT)]
-    [25   (cstr-ptr CSTR_ERR_RANGE)]
-    [26   (cstr-ptr CSTR_ERR_NOTADB)]
-    [27   (cstr-ptr CSTR_ERR_NOTICE)]
-    [28   (cstr-ptr CSTR_ERR_WARNING)]
-    [100  (cstr-ptr CSTR_ERR_ROW)]
-    [101  (cstr-ptr CSTR_ERR_DONE)]
-    [else (cstr-ptr CSTR_ERR_UNKNOWN)]))
+    [0    (cstr-lit "not an error\0")]
+    [1    (cstr-lit "SQL logic error\0")]
+    [2    (cstr-lit "internal logic error\0")]
+    [3    (cstr-lit "access permission denied\0")]
+    [4    (cstr-lit "query aborted\0")]
+    [516  (cstr-lit "abort due to ROLLBACK\0")]     ;; SQLITE_ABORT | (2 << 8)
+    [5    (cstr-lit "database is locked\0")]
+    [261  (cstr-lit "database is locked (recovery)\0")] ;; SQLITE_BUSY | (1 << 8)
+    [517  (cstr-lit "database snapshot conflict\0")]    ;; SQLITE_BUSY | (2 << 8)
+    [6    (cstr-lit "database table is locked\0")]
+    [7    (cstr-lit "out of memory\0")]
+    [8    (cstr-lit "attempt to write a readonly database\0")]
+    [264  (cstr-lit "attempt to write a readonly database (recovery)\0")] ;; SQLITE_READONLY | (1 << 8)
+    [9    (cstr-lit "interrupted\0")]
+    [10   (cstr-lit "disk I/O error\0")]
+    [266  (cstr-lit "disk I/O error (read)\0")]    ;; SQLITE_IOERR | (1 << 8)
+    [522  (cstr-lit "disk I/O error (short read)\0")] ;; SQLITE_IOERR | (2 << 8)
+    [778  (cstr-lit "disk I/O error (write)\0")]   ;; SQLITE_IOERR | (3 << 8)
+    [1034 (cstr-lit "disk I/O error (fsync)\0")]   ;; SQLITE_IOERR | (4 << 8)
+    [11   (cstr-lit "database disk image is malformed\0")]
+    [12   (cstr-lit "unknown operation\0")]
+    [13   (cstr-lit "database or disk is full\0")]
+    [14   (cstr-lit "unable to open database file\0")]
+    [15   (cstr-lit "locking protocol\0")]
+    [16   (cstr-lit "empty database\0")]
+    [17   (cstr-lit "database schema has changed\0")]
+    [18   (cstr-lit "string or blob too big\0")]
+    [19   (cstr-lit "constraint failed\0")]
+    [275  (cstr-lit "CHECK constraint failed\0")]    ;; SQLITE_CONSTRAINT | (1 << 8)
+    [787  (cstr-lit "FOREIGN KEY constraint failed\0")] ;; SQLITE_CONSTRAINT | (3 << 8)
+    [1299 (cstr-lit "NOT NULL constraint failed\0")] ;; SQLITE_CONSTRAINT | (5 << 8)
+    [1555 (cstr-lit "PRIMARY KEY constraint failed\0")] ;; SQLITE_CONSTRAINT | (6 << 8)
+    [1811 (cstr-lit "trigger constraint failed\0")]  ;; SQLITE_CONSTRAINT | (7 << 8)
+    [2067 (cstr-lit "UNIQUE constraint failed\0")]   ;; SQLITE_CONSTRAINT | (8 << 8)
+    [2579 (cstr-lit "ROWID constraint failed\0")]    ;; SQLITE_CONSTRAINT | (10 << 8)
+    [(3091 20) (cstr-lit "datatype mismatch\0")] ;; SQLITE_CONSTRAINT_DATATYPE | SQLITE_MISMATCH
+    [21   (cstr-lit "bad parameter or other API misuse\0")]
+    [22   (cstr-lit "large file support is disabled\0")]
+    [23   (cstr-lit "authorization denied\0")]
+    [24   (cstr-lit "format error\0")]
+    [25   (cstr-lit "column index out of range\0")]
+    [26   (cstr-lit "file is not a database: SQLite file format is not supported (API-compatible only)\0")]
+    [27   (cstr-lit "notification message\0")]
+    [28   (cstr-lit "warning message\0")]
+    [100  (cstr-lit "another row available\0")]
+    [101  (cstr-lit "no more rows available\0")]
+    [else (cstr-lit "unknown error\0")]))
 
 (define-fn (sql-lib-open-err-msg [rc : i32]) -> (Ptr u8)
   (switch rc
-    [26   (cstr-ptr CSTR_OPEN_NOTADB)]
-    [11   (cstr-ptr CSTR_ERR_CORRUPT)]
-    [else (cstr-ptr CSTR_ERR_CANTOPEN)]))
+    [26   (cstr-lit "SQLite file format is not supported (API-compatible only; dump SQL with sqlite3 and import into a new database)\0")]
+    [11   (cstr-lit "database disk image is malformed\0")]
+    [else (cstr-lit "unable to open database file\0")]))
 
 (define-fn (sql-lib-dbcfg-bit [op : i32]) -> u32
   (switch op
@@ -753,8 +662,8 @@
 
 (define-fn (sql-lib-fk-action-str [a : i32]) -> (Ptr u8)
   (switch a
-    [2    (cstr-ptr CSTR_FK_CASCADE)]
-    [3    (cstr-ptr CSTR_FK_SET_NULL)]
-    [4    (cstr-ptr CSTR_FK_SET_DEFAULT)]
-    [1    (cstr-ptr CSTR_FK_RESTRICT)]
-    [else (cstr-ptr CSTR_FK_NO_ACTION)]))
+    [2    (cstr-lit "CASCADE\0")]
+    [3    (cstr-lit "SET NULL\0")]
+    [4    (cstr-lit "SET DEFAULT\0")]
+    [1    (cstr-lit "RESTRICT\0")]
+    [else (cstr-lit "NO ACTION\0")]))

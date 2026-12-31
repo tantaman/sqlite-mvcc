@@ -48,7 +48,10 @@
     CowKBLeafData cow-kbleaf-encode cow-kbleaf-decode cow-kbleaf-decode-slice CowKBInternalData
     cow-kbinternal-encode cow-kbinternal-decode cow-kbinternal-decode-slice CowCatalogTable
     CowCatalogIndex CowCatalogData cow-catalog-encode cow-catalog-decode CowFreedPage
-    cow-freelist-encode cow-freelist-decode)
+    cow-freelist-encode cow-freelist-decode COW_FREELIST_V2_MAGIC COW_FREELIST_V2_ROOT_CAP
+    COW_FREELIST_V2_BLOCK_CAP CowFreelistV2Root CowFreelistV2Block cow-freelist-is-v2?
+    cow-freelist-v2-encode-root cow-freelist-v2-decode-root cow-freelist-v2-encode-block-range
+    cow-freelist-v2-decode-block)
   (entry "format.rkt"
     Corrupt DiskIO varint-size decode-varint encode-varint serial-type-body-len
     ext-serial-body-len record-builder-encode record-col-count record-decode-col

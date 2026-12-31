@@ -104,7 +104,7 @@
                 (with-view #:mut ([out row -> slab])
                   (if raw-copy (sql-copy-cell! out tag i f data n)
                       (sql-assigned-value! out aff tag i f data n)))))]
-         [keep (or raw-copy (and staged (sql-write-unchanged? tag aff #f CONFLICT_ABORT))
+         [keep (or raw-copy (and staged (sql-write-unchanged? tag f aff #f CONFLICT_ABORT))
                    (and (= tag (field v tag)) (or (>= tag 3) (= aff AFF_BLOB))))])
     (let ([sub (if keep subtype 0)])
       (set-field! v slab-id 2)

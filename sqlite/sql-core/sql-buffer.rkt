@@ -30,8 +30,8 @@
   (bytes-push! b 78) (bytes-push! b 85) (bytes-push! b 76) (bytes-push! b 76)
   (sql-terminate! b))
 
-;; Both quote() and expanded SQL emit literals. GROUP_CONCAT appends
-;; unquoted text with exactly the same numeric conversions.
+;; Both quote() and expanded SQL emit literals; quote() handles REALs itself.
+;; GROUP_CONCAT appends unquoted text with exactly the same numeric conversions.
 (define-fn (sql-append-value! [b : (Mut Bytes)] [literal : bool] [tag : i32]
                              [i : i64] [f : f64] [s : (Ref (Slice u8 n))] [n : u64]) -> Unit
   (cond

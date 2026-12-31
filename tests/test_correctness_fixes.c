@@ -5,6 +5,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1484,6 +1485,63 @@ static int reindex_auth_cb(void *arg, int action, const char *a1, const char *a2
     return SQLITE_OK;
 }
 
+/* Two transactions each see that the other's key is missing, and add their own. Whatever the table
+ * and the query look like, only one of them may commit. */
+static void test_ssi_empty_range_in_every_plan(void) {
+    static const struct { const char *ddl, *key[2], *fill; } T[] = {
+        { "CREATE TABLE t(id INTEGER PRIMARY KEY, c1 INT, v INT)", { "24", "27" }, "100 + n" },
+        { "CREATE TABLE t(id TEXT, c1 INT, v INT, PRIMARY KEY(id, c1))", { "'k024'", "'k027'" }, "'j' || n" },
+        { "CREATE TABLE t(id TEXT, c1 INT, v INT); CREATE INDEX i ON t(id)", { "'k024'", "'k027'" }, "'j' || n" },
+        { "CREATE TABLE t(id TEXT PRIMARY KEY, c1 INT, v INT) WITHOUT ROWID", { "'k024'", "'k027'" }, "'j' || n" },
+        { "CREATE TABLE t(id TEXT, c1 INT, v INT, PRIMARY KEY(id, c1)) WITHOUT ROWID", { "'k024'", "'k027'" }, "'j' || n" },
+        { "CREATE TABLE t(c1 INTEGER PRIMARY KEY, id TEXT, v INT) WITHOUT ROWID; CREATE INDEX i ON t(id)", { "'k024'", "'k027'" }, "'j' || n" },
+    };
+    static const char *const Q[] = {
+        "SELECT * FROM t WHERE id = %s",
+        "SELECT v FROM t WHERE id = %s AND v = 1",
+        "SELECT * FROM t WHERE id IN (%s)",
+        "SELECT * FROM t WHERE id >= %1$s AND id <= %1$s",
+        "SELECT * FROM t WHERE id = %s ORDER BY c1 DESC",
+        "SELECT DISTINCT v FROM t WHERE id = %s",
+        "SELECT v, count(*) FROM t WHERE id = %s GROUP BY v",
+        "SELECT * FROM t a JOIN o ON o.x = a.v WHERE a.id = %s",
+        "SELECT * FROM o LEFT JOIN t a ON a.id = %s WHERE a.v = 1",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM t WHERE id = %s)",
+        "DELETE FROM t WHERE id = %s RETURNING v",
+        "INSERT INTO o SELECT 9 FROM t WHERE id = %s RETURNING x",
+    };
+    static const int ROWS[] = { 0, 3, 40 };
+    int n = 0;
+    for (size_t t = 0; t < sizeof T / sizeof *T; t++) for (size_t r = 0; r < 3; r++) for (size_t q = 0; q < sizeof Q / sizeof *Q; q++) {
+        char uri[64], sql[512];
+        snprintf(uri, sizeof uri, "file:empty_range_%d?mode=memory&cache=shared", n++);
+        sqlite3 *db[2] = { NULL, NULL };
+        for (int i = 0; i < 2; i++) {
+            CHECK(sqlite3_open_v2(uri, &db[i], SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, NULL) == SQLITE_OK, "open");
+        }
+        CHECK(exec_sql(db[0], T[t].ddl) == SQLITE_OK, "%s: %s", T[t].ddl, sqlite3_errmsg(db[0]));
+        exec_sql(db[0], "CREATE TABLE o(x INT); INSERT INTO o VALUES (1), (2)");
+        snprintf(sql, sizeof sql, "WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < %d) "
+                 "INSERT INTO t(id, c1, v) SELECT %s, n, 1 FROM g", ROWS[r], T[t].fill);
+        if (ROWS[r]) CHECK(exec_sql(db[0], sql) == SQLITE_OK, "%s: %s", sql, sqlite3_errmsg(db[0]));
+        int committed = 0;
+        for (int i = 0; i < 2; i++) exec_sql(db[i], "BEGIN");
+        for (int i = 0; i < 2; i++) {
+            int rc = 0;
+            snprintf(sql, sizeof sql, Q[q], T[t].key[1 - i]);
+            query_i64(db[i], sql, &rc);
+            CHECK(rc == SQLITE_DONE, "%s: rc=%d %s", sql, rc, sqlite3_errmsg(db[i]));
+        }
+        for (int i = 0; i < 2; i++) {
+            snprintf(sql, sizeof sql, "INSERT INTO t(id, c1, v) VALUES (%s, %d, 1)", T[t].key[i], 1000 + i);
+            CHECK(exec_sql(db[i], sql) == SQLITE_OK, "%s: %s", sql, sqlite3_errmsg(db[i]));
+        }
+        for (int i = 0; i < 2; i++) committed += exec_sql(db[i], "COMMIT") == SQLITE_OK;
+        CHECK(committed == 1, "%d of 2 committed with %d rows in %s, after %s", committed, ROWS[r], T[t].ddl, Q[q]);
+        for (int i = 0; i < 2; i++) sqlite3_close(db[i]);
+    }
+}
+
 static void test_compound_progress_interrupt_and_reindex_auth(void) {
     sqlite3 *db = NULL;
     CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open :memory:");
@@ -1571,6 +1629,93 @@ static void test_compound_progress_interrupt_and_reindex_auth(void) {
     sqlite3_set_authorizer(db, NULL, NULL);
     sqlite3_close(db);
 }
+
+/* The values of the first row, with "+0" and "-0" for a REAL zero. */
+static const char *first_row(sqlite3 *db, const char *sql) {
+    static char out[512];
+    size_t n = 0;
+    sqlite3_stmt *st = NULL;
+    out[0] = '\0';
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+        for (int c = 0; c < sqlite3_column_count(st) && n < sizeof(out); c++) {
+            const char *text = (const char *)sqlite3_column_text(st, c);
+            double d = sqlite3_column_double(st, c);
+            if (sqlite3_column_type(st, c) == SQLITE_FLOAT && d == 0.0) text = signbit(d) ? "-0" : "+0";
+            n += (size_t)snprintf(out + n, sizeof(out) - n, "%s%s", c ? " " : "", text ? text : "NULL");
+        }
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+/* What SQLite 3.51.0 answers. */
+static void test_negative_zero_and_quoted_reals(void) {
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(":memory:", &db) == SQLITE_OK, "open mem");
+    #define ROW(sql, want) do { \
+        const char *got = first_row(db, sql); \
+        CHECK(strcmp(got, want) == 0, "%s: want %s, got %s", sql, want, got); \
+    } while (0)
+
+    /* A REAL column has no -0.0, whether the row or an index answers. */
+    CHECK(exec_sql(db,
+        "CREATE TABLE z(id INTEGER PRIMARY KEY, x REAL, y, s REAL AS (x * -1) STORED);"
+        "CREATE INDEX zx ON z(x, y);"
+        "INSERT INTO z(id, x, y) VALUES (1, -0.0, -0.0), (2, '-0.0', '-0.0');"
+        "INSERT INTO z(id, x, y) SELECT id + 2, y, y FROM z;") == SQLITE_OK, "fill z");
+    for (int id = 1; id <= 4; id++) {
+        char sql[160];
+        snprintf(sql, sizeof(sql), "SELECT x, typeof(x), s FROM z NOT INDEXED WHERE id = %d", id);
+        ROW(sql, "+0 real +0");
+        snprintf(sql, sizeof(sql), "SELECT x, typeof(x) FROM z INDEXED BY zx WHERE id = %d", id);
+        ROW(sql, "+0 real");
+    }
+    ROW("SELECT y FROM z WHERE id = 1", "-0");
+    ROW("SELECT y FROM z WHERE id = 2", "-0.0");
+    ROW("UPDATE z SET x = -0.0, y = -0.0 WHERE id = 4 RETURNING x, y, s", "+0 -0 +0");
+    ROW("INSERT INTO z(id, x) VALUES (4, 1) ON CONFLICT(id) DO UPDATE SET x = -0.0 RETURNING x", "+0");
+    sqlite3_stmt *st = NULL;
+    CHECK(exec_sql(db, "CREATE TABLE r(a REAL, b REAL);") == SQLITE_OK, "create r");
+    CHECK(sqlite3_prepare_v2(db, "INSERT INTO r VALUES (?, ?)", -1, &st, NULL) == SQLITE_OK, "prepare r");
+    sqlite3_bind_double(st, 1, -0.0);
+    sqlite3_bind_double(st, 2, -1.5);
+    CHECK(sqlite3_step(st) == SQLITE_DONE, "insert r");
+    sqlite3_finalize(st);
+    ROW("SELECT a, b FROM r", "+0 -1.5");
+    CHECK(exec_sql(db, "ALTER TABLE r ADD COLUMN c REAL DEFAULT -0.0;") == SQLITE_OK, "add c");
+    ROW("SELECT c FROM r", "+0");
+
+    /* A minus is 0 - x, except before a number. */
+    ROW("SELECT -0.0, -(0.0), - -0.0, -(0.0 + 0), -'0.0', -x, -abs(x), -1.5, - -2 FROM z", "-0 -0 +0 +0 +0 +0 +0 -1.5 2");
+    ROW("SELECT CAST(-0.0 AS REAL), x * -1.0 FROM z", "-0 -0");
+
+    ROW("SELECT quote(0.5), quote(-0.0), quote(9e999), quote(-9e999)", "0.5 0.0 9.0e+999 -9.0e+999");
+    ROW("SELECT quote(0.1 + 0.2), quote(1.0 / 3), quote(-2.0 / 3)",
+        "3.000000000000000445e-01 3.333333333333333148e-01 -6.666666666666666296e-01");
+    ROW("SELECT quote(1e15), quote(1e23), quote(1234.5), quote(123456789012345680.0), quote(9223372036854775807.0)",
+        "1.0e+15 1.0e+23 1234.5 1.2345678901234568e+17 9.22337203685477581e+18");
+    ROW("SELECT quote(5e-324), quote(1.7976931348623157e308), quote(2.2250738585072014e-308)",
+        "4.94065645841247e-324 1.797693134862315692e+308 2.225073858507201383e-308");
+    /* It always reads back as the same number. SQLite's does not, far away from 1.0. */
+    CHECK(sqlite3_prepare_v2(db, "SELECT quote(?)", -1, &st, NULL) == SQLITE_OK, "prepare quote");
+    uint64_t bits = 0x9e3779b97f4a7c15u;
+    int wrong = 0;
+    for (int i = 0; i < 50000; i++) {
+        bits ^= bits << 13; bits ^= bits >> 7; bits ^= bits << 17;
+        double d;
+        memcpy(&d, &bits, sizeof(d));
+        if (!isfinite(d)) continue;
+        sqlite3_bind_double(st, 1, d);
+        const char *text = sqlite3_step(st) == SQLITE_ROW ? (const char *)sqlite3_column_text(st, 0) : NULL;
+        wrong += !text || strtod(text, NULL) != d;
+        sqlite3_reset(st);
+    }
+    sqlite3_finalize(st);
+    CHECK(wrong == 0, "quote() of %d REALs reads back as another number", wrong);
+    #undef ROW
+    sqlite3_close(db);
+}
+
 #define RUN_TEST(fn, label) do { \
     g_suite_failed = 0; \
     fn(); \
@@ -1613,6 +1758,8 @@ int main(void) {
     RUN_TEST(test_pragma_columns_before_step,            "26. PRAGMA column names before the first step");
     RUN_TEST(test_shutdown_and_reuse,                    "27. sqlite3_shutdown, and using the library after it");
     RUN_TEST(test_compound_progress_interrupt_and_reindex_auth, "28. INTERSECT/EXCEPT & recursive CTE progress-handler interrupts + SQLITE_REINDEX authorizer");
+    RUN_TEST(test_ssi_empty_range_in_every_plan,         "29. A range that the planner finds empty counts as read, in every plan");
+    RUN_TEST(test_negative_zero_and_quoted_reals,       "30. -0.0 in REAL columns, unary minus & digits of quote()");
     printf("\nCorrectness Fixes Summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

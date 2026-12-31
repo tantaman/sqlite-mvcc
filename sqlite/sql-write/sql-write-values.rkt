@@ -220,7 +220,7 @@
                   (let ([tg (field v tag)])
                     (cond
                       [(and (= tg 2) (f= (field v f) (field v f)))
-                       (array-set! reals c (field v f))]
+                       (array-set! reals c (f+ (field v f) 0.0))] ; no -0.0 in a REAL column
                       [(= tg 1)
                        (array-set! reals c (i64->f64 (field v i)))]
                       [(= tg 3)

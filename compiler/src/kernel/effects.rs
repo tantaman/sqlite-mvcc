@@ -239,11 +239,52 @@ fn unhandled_effect_err(
 // Fixed-point colourless suspension inference
 // ============================================================================
 
+/// Functions known to suspend, by `"Suspend"` or `"SuspendWait"`: the module's own, over those of
+/// the modules it imports.
+struct SuspendingFns<'a> {
+    env: &'a CheckEnv<'a>,
+    /// Whether to leave out those that only `SuspendWait`.
+    actor_only: bool,
+    own: HashMap<KRef, String>,
+}
+
+impl SuspendingFns<'_> {
+    fn get(&self, r: &KRef) -> Option<&str> {
+        let own = self.own.get(r).map(String::as_str);
+        own.or_else(|| self.env.imported_suspension(r, self.actor_only))
+    }
+
+    fn contains_key(&self, r: &KRef) -> bool {
+        self.get(r).is_some()
+    }
+
+    fn insert(&mut self, r: KRef, kind: String) {
+        self.own.insert(r, kind);
+    }
+
+    /// Add a function that declares these effects.
+    fn declare(&mut self, r: KRef, effects: &[KRef]) {
+        if let Some(kind) = declared_suspension(effects, self.actor_only) {
+            self.insert(r, kind.to_string());
+        }
+    }
+}
+
+/// How a function that declares these effects suspends, if it does. `Suspend` goes first.
+pub fn declared_suspension(effects: &[KRef], actor_only: bool) -> Option<&'static str> {
+    let declares = |name: &str| effects.iter().any(|eff| eff.name == name);
+    if declares("Suspend") {
+        Some("Suspend")
+    } else {
+        (!actor_only && declares("SuspendWait")).then_some("SuspendWait")
+    }
+}
+
 fn view_suspend_kind<'a>(
     v: &ViewExpr,
-    susp_fns: &'a HashMap<KRef, String>,
+    susp_fns: &'a SuspendingFns<'_>,
     dt_susp: &'a HashMap<KRef, String>,
-    env: &CheckEnv,
+    env: &CheckEnv<'_>,
     actor_only: bool,
 ) -> Option<&'a str> {
     match v {
@@ -267,9 +308,9 @@ fn view_suspend_kind<'a>(
 
 fn expr_suspend_kind<'a>(
     e: &Expr,
-    susp_fns: &'a HashMap<KRef, String>,
+    susp_fns: &'a SuspendingFns<'_>,
     dt_susp: &'a HashMap<KRef, String>,
-    env: &CheckEnv,
+    env: &CheckEnv<'_>,
     actor_only: bool,
 ) -> Option<&'a str> {
     match &e.kind {
@@ -288,7 +329,7 @@ fn expr_suspend_kind<'a>(
             if let Callee::TopLevel(r) = callee {
                 if let Some((cref, _)) = env.lookup_fn(r) {
                     if let Some(kind) = susp_fns.get(&cref) {
-                        return Some(kind.as_str());
+                        return Some(kind);
                     }
                 }
             }
@@ -298,7 +339,7 @@ fn expr_suspend_kind<'a>(
         ExprKind::TailCall { callee, args, .. } => {
             if let Some((cref, _)) = env.lookup_fn(callee) {
                 if let Some(kind) = susp_fns.get(&cref) {
-                    return Some(kind.as_str());
+                    return Some(kind);
                 }
             }
             args.iter()
@@ -322,7 +363,7 @@ fn expr_suspend_kind<'a>(
         } => {
             if let Some((cref, _)) = env.lookup_fn(callee) {
                 if let Some(kind) = susp_fns.get(&cref) {
-                    return Some(kind.as_str());
+                    return Some(kind);
                 }
             }
             args.iter()
@@ -446,45 +487,24 @@ fn expr_suspend_kind<'a>(
     }
 }
 
-fn compute_suspend_maps(
+fn compute_suspend_maps<'a>(
     m: &ParsedModule,
-    env: &CheckEnv<'_>,
+    env: &'a CheckEnv<'a>,
 ) -> (
-    HashMap<KRef, String>,
+    SuspendingFns<'a>,
     HashMap<KRef, String>,
     HashSet<KRef>,
 ) {
-    let mut susp_fns: HashMap<KRef, String> = env.visible_may_suspend_fns();
-    let mut actor_susp_fns: HashMap<KRef, String> = env
-        .visible_may_actor_suspend_fns()
-        .into_iter()
-        .map(|k| (k, "Suspend".to_string()))
-        .collect();
+    let known = |actor_only| SuspendingFns { env, actor_only, own: HashMap::new() };
+    let (mut susp_fns, mut actor_susp_fns) = (known(false), known(true));
 
     // Seed from `import-c #:effects (Suspend|SuspendWait)` and explicit `#:effects` annotations.
-    for (kr, im) in env.visible_imports_c() {
-        for eff in &im.effects {
-            if eff.name == "Suspend" {
-                susp_fns.insert(*kr, "Suspend".to_string());
-                actor_susp_fns.insert(*kr, "Suspend".to_string());
-            } else if eff.name == "SuspendWait" {
-                susp_fns
-                    .entry(*kr)
-                    .or_insert_with(|| "SuspendWait".to_string());
-            }
-        }
-    }
-    for (kr, f) in env.visible_fns() {
-        for eff in &f.effects {
-            if eff.name == "Suspend" {
-                susp_fns.insert(*kr, "Suspend".to_string());
-                actor_susp_fns.insert(*kr, "Suspend".to_string());
-            } else if eff.name == "SuspendWait" {
-                susp_fns
-                    .entry(*kr)
-                    .or_insert_with(|| "SuspendWait".to_string());
-            }
-        }
+    let imports = m.imports_c.iter().map(|im| (&im.name, &im.effects));
+    let fns = m.fns.iter().map(|f| (&f.name, &f.effects));
+    for (name, effects) in imports.chain(fns) {
+        let r = KRef::qualified(&env.mod_path, name);
+        susp_fns.declare(r, effects);
+        actor_susp_fns.declare(r, effects);
     }
 
     let mut dt_susp: HashMap<KRef, String> = HashMap::new();
@@ -493,12 +513,12 @@ fn compute_suspend_maps(
     // Fixed-point propagation across functions, C exports, and dispatch tables in this module.
     loop {
         let mut changed = false;
-        for (tref, dt) in env.visible_dispatch_tables() {
+        for (tref, dt) in env.dispatch_tables().iter() {
             if !dt_susp.contains_key(tref) {
                 for entry in &dt.entries {
                     if let Some((ecr, _)) = env.lookup_fn(entry) {
                         if let Some(kind) = susp_fns.get(&ecr) {
-                            dt_susp.insert(tref.clone(), kind.clone());
+                            dt_susp.insert(tref.clone(), kind.to_string());
                             changed = true;
                             break;
                         }
@@ -560,7 +580,7 @@ fn compute_suspend_maps(
         }
     }
 
-    let actor_set: HashSet<KRef> = actor_susp_fns.into_keys().collect();
+    let actor_set: HashSet<KRef> = actor_susp_fns.own.into_keys().collect();
     (susp_fns, dt_susp, actor_set)
 }
 
@@ -878,7 +898,7 @@ fn compute_impure_c_maps(
 
     loop {
         let mut changed = false;
-        for (tref, dt) in env.visible_dispatch_tables() {
+        for (tref, dt) in env.dispatch_tables().iter() {
             if !dt_impure.contains_key(tref) {
                 for entry in &dt.entries {
                     if let Some((ecr, _)) = env.lookup_fn(entry) {
@@ -932,7 +952,7 @@ fn check_expr_effects(
     avail: &HashSet<KRef>,
     barrier: BarrierCtx<'_>,
     epoch_safe_lams: &HashSet<String>,
-    susp_fns: &HashMap<KRef, String>,
+    susp_fns: &SuspendingFns<'_>,
     dt_susp: &HashMap<KRef, String>,
     pctx: PolicyCtx<'_>,
     env: &CheckEnv<'_>,
@@ -2417,6 +2437,7 @@ pub fn check_effects_module(
     env: &CheckEnv<'_>,
 ) -> Result<ModuleSuspendSummary, String> {
     let (susp_fns, dt_susp, actor_susp_fns) = compute_suspend_maps(m, env);
+
     let mut call_graph: HashMap<KRef, HashSet<KRef>> = HashMap::new();
     let mut view_graph: HashMap<KRef, HashSet<KRef>> = HashMap::new();
     let mut view_fns: Vec<(KRef, String, Loc)> = Vec::new();
@@ -2678,7 +2699,7 @@ pub fn check_effects_module(
     for f in &m.fns {
         let fref = KRef::qualified(&env.mod_path, &f.name);
         if let Some(kind) = susp_fns.get(&fref) {
-            summary.may_suspend_fns.insert(f.name.clone(), kind.clone());
+            summary.may_suspend_fns.insert(f.name.clone(), kind.to_string());
         }
         if actor_susp_fns.contains(&fref) {
             summary.may_actor_suspend_fns.insert(f.name.clone());
@@ -2694,7 +2715,7 @@ pub fn check_effects_module(
         if let Some(kind) = susp_fns.get(&eref) {
             summary
                 .may_suspend_fns
-                .insert(ex.name.clone(), kind.clone());
+                .insert(ex.name.clone(), kind.to_string());
         }
         if actor_susp_fns.contains(&eref) {
             summary.may_actor_suspend_fns.insert(ex.name.clone());

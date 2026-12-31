@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use crate::kernel::ast::*;
 use crate::kernel::elaborate::{CheckEnv, FnCalleeDecl};
-use crate::kernel::parse::ParsedModule;
 use crate::kernel::persist::ScopeMap;
+use crate::kernel::parse::ParsedModule;
 use crate::kernel::smt::tier1_filter_proven;
 use crate::sexpr::Loc;
 
@@ -6436,7 +6436,7 @@ impl<'a> OblGen<'a> {
                                     if inv_fields.contains(&f.name) {
                                         if let Type::Int(w, s) = f.ty.subst_types(&tenv) {
                                             let vn = self.next_id(&format!("sf_{}", f.name));
-                                            tmp_ctx.vars.insert(vn.clone(), (w, s));
+                                            tmp_ctx.vars.insert(vn.to_string(), (w, s));
                                             let vix = Ix::Var(vn, w, s);
                                             pre_subst.insert(f.name.clone(), vix.clone());
                                             if &f.name == field_name {
@@ -6458,7 +6458,7 @@ impl<'a> OblGen<'a> {
                                         let fty = f.ty.subst_types(&tenv);
                                         if let Type::Int(w, s) = fty {
                                             let vn = self.next_id(&format!("sf_{}", f.name));
-                                            tmp_ctx.vars.insert(vn.clone(), (w, s));
+                                            tmp_ctx.vars.insert(vn.to_string(), (w, s));
                                             let vix = Ix::Var(vn, w, s);
                                             pre_subst.insert(f.name.clone(), vix.clone());
                                             post_subst.insert(f.name.clone(), vix);
@@ -9297,7 +9297,7 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv<'_>) -> (Vec<
             .collect();
         let view_out_params = f.view_sig().map(|(_, out_ps, _)| out_ps.to_vec());
         let mut ctx = OblCtx {
-            fn_name: f.name.clone().into(),
+            fn_name: f.name.as_str().into(),
             vars,
             immut_vars,
             mut_ssa: ScopeMap::new(),
@@ -9396,7 +9396,7 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv<'_>) -> (Vec<
             .map(|p| (p.name.clone(), p.ty.clone()))
             .collect();
         let mut ctx = OblCtx {
-            fn_name: ex.name.clone().into(),
+            fn_name: ex.name.as_str().into(),
             vars,
             immut_vars,
             mut_ssa: ScopeMap::new(),
@@ -9438,7 +9438,7 @@ pub fn collect_obligations_module(m: &ParsedModule, env: &CheckEnv<'_>) -> (Vec<
             .map(|p| (p.name.clone(), p.ty.clone()))
             .collect();
         let mut ctx = OblCtx {
-            fn_name: t.name.clone().into(),
+            fn_name: t.unit_name().as_str().into(),
             vars,
             immut_vars,
             mut_ssa: ScopeMap::new(),

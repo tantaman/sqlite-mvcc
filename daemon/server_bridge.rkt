@@ -472,6 +472,12 @@
                                              [dst : (Mut (Slice u8 cap))] [cap : u64]) -> u64
   (let-view ([b (field dr exec-body)]) (copy-bytes-out b dst cap)))
 
+(export-c (daemon_br_dispatch_ivm_after [dr : (Ref DispatchResult)]) -> u64
+  (field dr ivm-after))
+
+(export-c (daemon_br_dispatch_ivm_wait_ms [dr : (Ref DispatchResult)]) -> u64
+  (field dr ivm-wait-ms))
+
 (export-c (daemon_br_exec_lane [h : (Ref DaemonCoreHandle)]
                                [db : (Ref (Slice u8 dlen))] [dlen : u64]
                                [ref_kind : i32]

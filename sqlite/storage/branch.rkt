@@ -62,6 +62,8 @@
          db-engine-sweep-objects!
          db-engine-sweep-after-gc!
          db-engine-diff-refs
+         db-engine-diff-roots
+         db-tx-diff-dirty!
          db-engine-diff-branch-from-base
          db-engine-diff-target-from-branch-base
          db-engine-open-ref-view
@@ -2531,6 +2533,79 @@
               (when (< (diff-find-index-idx idxs-a iname) 0)
                 (vec-push! entries (DiffEntry (DIFF_INDEX_ADD) iidb 0 iname (bytes-empty) sqlb (bytes-empty))))))
           (recur (+ j 1)))))
+    (DiffResult (BR_OK) (field ctrs pruned) (field ctrs loaded) entries)))
+
+;; Structural CoW diff between two pinned `(Shared DbRoot)` snapshots on `eng`
+;; (works identically across :memory:, POSIX CoW, and S3/R2 object storage).
+(define-fn (db-engine-diff-roots [eng : (Ref DbEngine)]
+                                 [root-a : (Ref (Shared DbRoot))]
+                                 [root-b : (Ref (Shared DbRoot))]
+                                 [include-add-drop-rows? : bool]) -> DiffResult
+  (when (and (= (db-root-commit-seq root-a) (db-root-commit-seq root-b))
+             (= (db-root-lineage root-a) (db-root-lineage root-b)))
+    (return (DiffResult (BR_OK) 0 0 (vec-new #:types (DiffEntry)))))
+  (with-view ([cv eng -> cow-pager])
+    (handle
+      (diff-roots! cv root-a root-b include-add-drop-rows?)
+      [(DiskIO)  (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry)))]
+      [(Corrupt) (DiffResult (BR_CORRUPT) 0 0 (vec-new #:types (DiffEntry)))])))
+
+(define-fn (diff-name-in-list? [watched : (Ref (Vec Bytes))] [name : (Ref Bytes)]) -> bool
+  (let-view ([(s n) (vec-slice watched)])
+    (when (= n 0) (return #t))
+    (loop ([i : u64 0]) #:invariant (<= i n)
+      (cond
+        [(= i n) #f]
+        [(let-view ([w (slice-at s i)]) (bytes-eq w name)) #t]
+        [else (recur (+ i 1))]))))
+
+;; Diff an active read-write transaction's dirty staged writes against its base snapshot
+;; (`tx.snapshot`), optionally filtered to `watched` table names (empty = all dirty tables).
+(define-fn (db-tx-diff-dirty! [tx : (Mut TxState)]
+                              [watched : (Ref (Vec Bytes))]) -> DiffResult
+  (let ([entries (vec-new #:types (DiffEntry))]
+        [ctrs    (DiffCounters 0 0)]
+        [tabs    (vec-new #:types (DiffTableMeta))]
+        [cv      (with-view ([c tx -> cow-pager])
+                   (let ([out (vec-new #:types ((Shared CowPager)))])
+                     (let-view ([(s n) (vec-slice c)])
+                       (loop ([i : u64 0]) #:invariant (<= i n)
+                         (when (< i n)
+                           (let-view ([cp (slice-at s i)])
+                             (vec-push! out (shared-clone cp)))
+                           (recur (+ i 1)))))
+                     out))])
+    (with-view ([ta tx -> snapshot shared-deref tables]
+                [ia tx -> snapshot shared-deref indexes])
+      (diff-collect-tables! ta ia tabs))
+    (let ([nt (vec-len tabs)])
+      (loop ([i : u64 0]) #:invariant (<= i nt)
+        (when (< i nt)
+          (when-let ([(Some ea) (vec-get tabs i)])
+            (let ([tname (with-view ([nm ea -> name]) (bytes-clone nm))]
+                  [tid   (field ea tid)]
+                  [clu   (field ea is-clustered)])
+              (when (diff-name-in-list? watched tname)
+                (if clu
+                    (let ([cid (with-view ([sn tx -> snapshot])
+                                 (db-root-table-clustered-idx sn tid))])
+                      (when (and (>= cid 0) (tx-index-dirty? tx (zext u32 cid)))
+                        (let ([kra (with-view ([kt ea -> ktree]) (shared-clone kt))]
+                              [krb (handle (tx-get-idx-overlay! tx (zext u32 cid))
+                                     [(TableNotFound) (kbtree-empty)])])
+                          (handle
+                            (diff-kbtrees! cv kra krb tid tname ctrs entries)
+                            [(DiskIO)  (return (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry))))]
+                            [(Corrupt) (return (DiffResult (BR_CORRUPT) 0 0 (vec-new #:types (DiffEntry))))]))))
+                    (when (tx-table-dirty? tx tid)
+                      (let ([ra (with-view ([tr ea -> tree]) (shared-clone tr))]
+                            [rb (handle (tx-get-table-overlay! tx tid)
+                                  [(TableNotFound) (btree-empty)])])
+                        (handle
+                          (diff-btrees! cv ra rb tid tname ctrs entries)
+                          [(DiskIO)  (return (DiffResult (BR_ERR) 0 0 (vec-new #:types (DiffEntry))))]
+                          [(Corrupt) (return (DiffResult (BR_CORRUPT) 0 0 (vec-new #:types (DiffEntry))))])))))))
+          (recur (+ i 1)))))
     (DiffResult (BR_OK) (field ctrs pruned) (field ctrs loaded) entries)))
 
 (define-fn (diff-refs-inner! [cv : (Ref (Vec (Shared CowPager)))]

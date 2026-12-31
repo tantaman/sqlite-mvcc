@@ -11,8 +11,7 @@
 ;;     replaces raw `bedrock_fiber_*` pointer arrays with RAII `(Vec Fiber)`
 ;;   - Nullable `(CFn ...)` (`cfn-null`, `cfn-null?`, `cfn-ref`, `cfn-call`)
 
-(require (for-syntax racket/base)
-         bedrock/unsafe
+(require bedrock/unsafe
          bedrock/std/vec
          bedrock/std/sync
          bedrock/std/fiber
@@ -177,22 +176,20 @@
   [worker : (Ptr SqlWorker)]
   [yields : u64])
 
-(define-syntax (with-ptr-ref stx)
-  (syntax-case stx ()
-    [(_ ([v p]) body ...)
-     #'(let ([_s (slice-from-raw-parts p 1)])
-         (let-view ([v (slice-at _s 0)]) body ...))]))
+(define-syntax-rule (with-ptr-ref ([v p]) body ...)
+  (let ([_s (slice-from-raw-parts p 1)])
+    (let-view ([v (slice-at _s 0)]) body ...)))
 
-(define-syntax (with-ptr-mut stx)
-  (syntax-case stx ()
+(define-syntax with-ptr-mut
+  (syntax-rules ()
     [(_ ([v p]) body ...)
-     #'(let ([_s (slice-from-raw-parts p 1)])
-         (let-view #:mut ([v (slice-at _s 0)]) body ...))]
+     (let ([_s (slice-from-raw-parts p 1)])
+       (let-view #:mut ([v (slice-at _s 0)]) body ...))]
     [(_ ([v1 p1] [v2 p2]) body ...)
-     #'(let ([_s1 (slice-from-raw-parts p1 1)]
-            [_s2 (slice-from-raw-parts p2 1)])
-         (let-view #:mut ([v1 (slice-at _s1 0)]
-                          [v2 (slice-at _s2 0)]) body ...))]))
+     (let ([_s1 (slice-from-raw-parts p1 1)]
+           [_s2 (slice-from-raw-parts p2 1)])
+       (let-view #:mut ([v1 (slice-at _s1 0)]
+                        [v2 (slice-at _s2 0)]) body ...))]))
 
 (define-fn (sqlite-rc->db-rc [rc : i32]) -> i32 #:inline always
   (if (= rc W_SQLITE_BUSY_SNAPSHOT) W_DB_CONFLICT rc))

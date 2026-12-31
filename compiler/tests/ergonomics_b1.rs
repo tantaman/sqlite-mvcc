@@ -395,7 +395,7 @@ fn let_else_and_if_when_let_positive_native_and_interp() {
 ;; Track drops with a static atomic counter to verify clean resource drops on divergence!
 (define-static DROP_COUNT : AtomicU64)
 
-(define-fn (drop-token [t : Token]) -> Unit
+(define-fn (drop-token [t : (Mut Token)]) -> Unit
   (ignore (atomic-fetch-add! (static-ref DROP_COUNT) 1))
   (void))
 
@@ -583,7 +583,7 @@ fn try_and_try_or_positive_native_and_interp() {
   (ParseErr [e : E]))
 
 (define-static TRY_DROPS : AtomicU64)
-(define-fn (drop-guard [g : Guard]) -> Unit
+(define-fn (drop-guard [g : (Mut Guard)]) -> Unit
   (ignore (atomic-fetch-add! (static-ref TRY_DROPS) 1))
   (void))
 (define-struct Guard #:drop drop-guard

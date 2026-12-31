@@ -19,20 +19,25 @@
 //!   transitive cross-CGU `available_externally` inlining, and `std::thread::scope` parallel
 //!   CGU / function emission with 100% deterministic output.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::kernel::ast::{
     cpu_features_to_llvm_string_for_target, CallConv, InlineAttr, CPU_FEATURE_TABLE,
 };
+use crate::kernel::codec::{Codec, Writer};
+use crate::kernel::core_facts::{BodyFacts, StorageId};
 use crate::kernel::core_ir::{
-    core_expr_size_at_most, needed_runtime_symbols, walk_core_expr, CExtAttr, CoreAtom,
+    needed_runtime_symbols, walk_core_expr, CExtAttr, CoreAtom,
     CoreAtomicOrder, CoreAtomicRmwOp, CoreBinOp, CoreDispatchTable, CoreExpr, CoreFn, CoreImport,
     CoreProg, CoreStorageScope, CoreTableData, CoreType, CoreUnOp, MemoryAttr,
 };
+use crate::kernel::name::Name;
+use crate::kernel::saved_module::{digest, Digest};
+use crate::parallel::in_parallel;
 use crate::sexpr::Loc;
-use crate::sha256::{sha256_hex, Sha256};
+use crate::sha256::{sha256_hex, to_hex, Sha256};
 use crate::target::BuildTarget;
 
 // ============================================================================
@@ -118,7 +123,6 @@ pub struct EmittedKernelCgu {
 pub struct EmittedKernelProgram {
     pub cgus: Vec<EmittedKernelCgu>,
     pub needed_runtime_syms: HashSet<String>,
-    pub total_ir_lines: usize,
 }
 
 /// Emit a verified `CoreProg` as one monolithic or multiple module-grouped LLVM IR CGUs.
@@ -127,416 +131,414 @@ pub fn emit_core_prog_llvm(
     tgt: &BuildTarget,
     opts: &LlvmEmitOptions,
 ) -> Result<EmittedKernelProgram, String> {
-    let tables = ProgramNameTables::build(prog, opts);
-    let needed_runtime_syms = needed_runtime_symbols(prog);
+    let facts = BodyFacts::of_program(prog);
+    let plan = LlvmPlan::new(prog, &facts, tgt, opts);
+    let texts = in_parallel(&plan.units, |unit| plan.emit(unit));
+    let mut cgus = Vec::with_capacity(plan.units.len());
+    for (unit, ir) in plan.units.iter().zip(texts) {
+        cgus.push(EmittedKernelCgu { id: unit.id.clone(), ir: ir?, fn_count: unit.fn_count });
+    }
+    Ok(EmittedKernelProgram { cgus, needed_runtime_syms: plan.needed_runtime_syms })
+}
 
-    let max_per = opts.max_fns_per_cgu.max(1);
+/// A part of a program that is compiled on its own.
+pub struct LlvmUnit {
+    pub id: String,
+    /// How many functions belong to it.
+    pub fn_count: usize,
+    /// Those, and after them copies of functions of other units, for inlining.
+    pub fns: Vec<usize>,
+    /// The functions of other units, and of C, that it only declares.
+    fn_decls: Vec<usize>,
+    imp_decls: Vec<usize>,
+}
 
-    // Single monolithic CGU path
-    if opts.whole_program {
-        let all_fn_idxs: Vec<usize> = (0..prog.fns.len()).collect();
-        let mut used_imp_idxs: HashSet<usize> = HashSet::new();
-        for f in &prog.fns {
-            let (_, im_refs) = collect_expr_refs(&f.body, &tables);
-            used_imp_idxs.extend(im_refs);
-        }
-        let mut ext_imp_decls: Vec<usize> = used_imp_idxs.into_iter().collect();
-        ext_imp_decls.sort_by(|&a, &b| {
-            let na = &tables.fn_llvm_names[prog.imports[a].name.as_str()];
-            let nb = &tables.fn_llvm_names[prog.imports[b].name.as_str()];
-            na.cmp(nb)
-        });
+/// How a program is divided into units. This follows from what is known about each body,
+/// without the bodies.
+pub struct LlvmPlan<'a> {
+    prog: &'a CoreProg,
+    facts: &'a [BodyFacts],
+    tgt: &'a BuildTarget,
+    opts: &'a LlvmEmitOptions,
+    tables: ProgramNameTables<'a>,
+    pub units: Vec<LlvmUnit>,
+    /// Whether the one unit is the whole program.
+    is_whole: bool,
+    /// Functions that a unit other than their own refers to.
+    cross_unit_fns: HashSet<usize>,
+    /// Functions to inline into the only one that calls them, though they are not small.
+    sole_caller_fns: HashSet<usize>,
+    /// Storage that must be the same in every unit, unless this is the whole program.
+    shared_storage: HashMap<&'a StorageId, SharedStorage>,
+    pub needed_runtime_syms: HashSet<String>,
+}
 
-        let empty_set: HashSet<usize> = HashSet::new();
-        let ir = emit_llvm_unit(
+impl<'a> LlvmPlan<'a> {
+    /// `facts` are about the functions of `prog`, in order.
+    pub fn new(
+        prog: &'a CoreProg,
+        facts: &'a [BodyFacts],
+        tgt: &'a BuildTarget,
+        opts: &'a LlvmEmitOptions,
+    ) -> Self {
+        let tables = ProgramNameTables::build(prog, facts, opts);
+        let mut plan = Self {
             prog,
-            &tables,
+            facts,
             tgt,
             opts,
-            "all",
-            &all_fn_idxs,
-            &empty_set,
-            &empty_set,
-            &empty_set,
-            &[],
-            &ext_imp_decls,
-            true,
-            None,
-            None,
-        )?;
-        let total_ir_lines = ir.bytes().filter(|&b| b == b'\n').count();
-        return Ok(EmittedKernelProgram {
-            cgus: vec![EmittedKernelCgu {
+            tables,
+            units: Vec::new(),
+            is_whole: opts.whole_program,
+            cross_unit_fns: HashSet::new(),
+            sole_caller_fns: HashSet::new(),
+            shared_storage: HashMap::new(),
+            needed_runtime_syms: needed_runtime_symbols(prog, facts),
+        };
+
+        // 1. Direct references & cross-CGU `available_externally` eligibility.
+        let fn_count = prog.fns.len();
+        let refs: Vec<(Vec<usize>, Vec<usize>)> =
+            facts.iter().map(|facts| plan.tables.refs(facts)).collect();
+        let raw_cgus = if plan.is_whole {
+            Vec::new()
+        } else {
+            partition_fns_into_cgus(&prog.fns, &refs, opts.max_fns_per_cgu.max(1))
+        };
+        if raw_cgus.len() <= 1 {
+            plan.is_whole = true;
+            let imports: HashSet<usize> = refs.iter().flat_map(|(_, imps)| imps).copied().collect();
+            plan.units.push(LlvmUnit {
                 id: "all".to_string(),
-                ir,
-                fn_count: prog.fns.len(),
-            }],
-            needed_runtime_syms,
-            total_ir_lines,
-        });
-    }
+                fn_count,
+                fns: (0..fn_count).collect(),
+                fn_decls: Vec::new(),
+                imp_decls: plan.in_name_order(imports, |i| &prog.imports[i].name),
+            });
+            return plan;
+        }
 
-    // Multi-CGU path:
-    // 1. Precompute direct references & cross-CGU `available_externally` eligibility.
-    let fn_count = prog.fns.len();
-    let mut direct_fn_refs: Vec<Vec<usize>> = Vec::with_capacity(fn_count);
-    let mut direct_imp_refs: Vec<Vec<usize>> = Vec::with_capacity(fn_count);
-    let mut self_rec: Vec<bool> = Vec::with_capacity(fn_count);
-    let mut caller_counts: Vec<usize> = vec![0; fn_count];
-
-    for (idx, f) in prog.fns.iter().enumerate() {
-        let (fr_set, ir_set) = collect_expr_refs(&f.body, &tables);
-        self_rec.push(fr_set.contains(&idx));
-        for &callee in &fr_set {
-            if callee != idx {
+        let mut caller_counts: Vec<usize> = vec![0; fn_count];
+        for (idx, (callees, _)) in refs.iter().enumerate() {
+            for &callee in callees.iter().filter(|&&callee| callee != idx) {
                 caller_counts[callee] += 1;
             }
         }
-
-        let mut fr: Vec<usize> = fr_set.into_iter().collect();
-        fr.sort_unstable();
-        direct_fn_refs.push(fr);
-
-        let mut ir_v: Vec<usize> = ir_set.into_iter().collect();
-        ir_v.sort_unstable();
-        direct_imp_refs.push(ir_v);
-    }
-
-    let mut inline_eligible: Vec<bool> = Vec::with_capacity(fn_count);
-    let mut sole_caller_hint: HashSet<usize> = HashSet::new();
-    for (idx, f) in prog.fns.iter().enumerate() {
-        let is_sole_caller = caller_counts[idx] == 1
-            && !self_rec[idx]
-            && tables.fastcc_fns.contains(f.name.as_str());
-        let size_limit = if is_sole_caller {
-            opts.inline_small_limit.saturating_mul(6)
-        } else {
-            opts.inline_small_limit
-        };
-        let eligible = !f.export
-            && (f.attrs.inline == Some(InlineAttr::Always)
-                || (size_limit > 0
-                    && f.attrs.inline != Some(InlineAttr::Never)
-                    && !f.attrs.cold
-                    && !self_rec[idx]
-                    && core_expr_size_at_most(&f.body, size_limit)));
-        if eligible && is_sole_caller && f.attrs.inline.is_none() && !f.attrs.cold {
-            sole_caller_hint.insert(idx);
+        let mut inline_eligible: Vec<bool> = Vec::with_capacity(fn_count);
+        for (idx, f) in prog.fns.iter().enumerate() {
+            let self_rec = refs[idx].0.contains(&idx);
+            let is_sole_caller = caller_counts[idx] == 1
+                && !self_rec
+                && plan.tables.fastcc_fns.contains(f.name.as_str());
+            let size_limit = if is_sole_caller {
+                opts.inline_small_limit.saturating_mul(6)
+            } else {
+                opts.inline_small_limit
+            };
+            let eligible = !f.export
+                && (f.attrs.inline == Some(InlineAttr::Always)
+                    || (size_limit > 0
+                        && f.attrs.inline != Some(InlineAttr::Never)
+                        && !f.attrs.cold
+                        && !self_rec
+                        && facts[idx].size <= size_limit));
+            if eligible && is_sole_caller && f.attrs.inline.is_none() && !f.attrs.cold {
+                plan.sole_caller_fns.insert(idx);
+            }
+            inline_eligible.push(eligible);
         }
-        inline_eligible.push(eligible);
-    }
 
-    let raw_cgus = partition_fns_into_cgus(&prog.fns, &direct_fn_refs, max_per);
-    if raw_cgus.len() <= 1 {
-        let all_fn_idxs: Vec<usize> = (0..fn_count).collect();
-        let mut used_imp_idxs: HashSet<usize> = HashSet::new();
-        for irs in &direct_imp_refs {
-            used_imp_idxs.extend(irs.iter().copied());
-        }
-        let mut ext_imp_decls: Vec<usize> = used_imp_idxs.into_iter().collect();
-        ext_imp_decls.sort_by(|&a, &b| {
-            let na = &tables.fn_llvm_names[prog.imports[a].name.as_str()];
-            let nb = &tables.fn_llvm_names[prog.imports[b].name.as_str()];
-            na.cmp(nb)
-        });
+        // 2. For each CGU, collect transitive cross-CGU `available_externally` helpers
+        //    and track every non-exported function referenced outside its home CGU.
+        for (id, own_fns) in raw_cgus {
+            let own_set: HashSet<usize> = own_fns.iter().copied().collect();
+            let mut inline_ext_set: HashSet<usize> = HashSet::new();
+            let mut worklist: Vec<usize> =
+                own_fns.iter().flat_map(|&fi| &refs[fi].0).copied().collect();
+            while let Some(ci) = worklist.pop() {
+                if inline_eligible[ci] && !own_set.contains(&ci) && inline_ext_set.insert(ci) {
+                    worklist.extend(&refs[ci].0);
+                }
+            }
 
-        let empty_set: HashSet<usize> = HashSet::new();
-        let ir = emit_llvm_unit(
-            prog,
-            &tables,
-            tgt,
-            opts,
-            "all",
-            &all_fn_idxs,
-            &empty_set,
-            &empty_set,
-            &empty_set,
-            &[],
-            &ext_imp_decls,
-            true,
-            None,
-            None,
-        )?;
-        let total_ir_lines = ir.bytes().filter(|&b| b == b'\n').count();
-        return Ok(EmittedKernelProgram {
-            cgus: vec![EmittedKernelCgu {
-                id: "all".to_string(),
-                ir,
+            let fn_count = own_fns.len();
+            let mut fns = own_fns;
+            fns.extend(&inline_ext_set);
+            fns[fn_count..].sort_by_key(|&fi| prog.fns[fi].name.as_str());
+
+            let used = |fi: &usize| refs[*fi].0.iter().filter(|callee| !own_set.contains(callee));
+            let used: HashSet<usize> = fns.iter().flat_map(used).copied().collect();
+            // Any `available_externally` helper also needs its authoritative home
+            // definition to have `hidden` linkage (fallback at -O0 or if not inlined).
+            plan.cross_unit_fns.extend(used.iter().chain(&inline_ext_set));
+            let declared = used.difference(&inline_ext_set).copied().collect();
+            let imports = fns.iter().flat_map(|&fi| &refs[fi].1).copied().collect();
+            let unit = LlvmUnit {
+                id,
                 fn_count,
-            }],
-            needed_runtime_syms,
-            total_ir_lines,
-        });
-    }
-
-    // 2. Plan each CGU: collect transitive cross-CGU `available_externally` helpers
-    //    and track every non-exported function referenced outside its home CGU.
-    struct CguPlan {
-        id: String,
-        own_count: usize,
-        all_unit_fns: Vec<usize>,
-        inline_ext_set: HashSet<usize>,
-        ext_fn_decls: Vec<usize>,
-        ext_imp_decls: Vec<usize>,
-    }
-
-    let mut cross_cgu_fns: HashSet<usize> = HashSet::new();
-    let mut plans: Vec<CguPlan> = Vec::with_capacity(raw_cgus.len());
-
-    for (cgu_id, own_fns) in raw_cgus {
-        let own_set: HashSet<usize> = own_fns.iter().copied().collect();
-        let mut inline_ext_set: HashSet<usize> = HashSet::new();
-        let mut worklist: Vec<usize> = Vec::new();
-        for &fi in &own_fns {
-            for &ref_idx in &direct_fn_refs[fi] {
-                if !own_set.contains(&ref_idx) {
-                    worklist.push(ref_idx);
-                }
-            }
-        }
-        while let Some(ci) = worklist.pop() {
-            if inline_eligible[ci] && !own_set.contains(&ci) && inline_ext_set.insert(ci) {
-                for &sub in &direct_fn_refs[ci] {
-                    if !own_set.contains(&sub) && !inline_ext_set.contains(&sub) {
-                        worklist.push(sub);
-                    }
-                }
-            }
+                fns,
+                fn_decls: plan.in_name_order(declared, |i| &prog.fns[i].name),
+                imp_decls: plan.in_name_order(imports, |i| &prog.imports[i].name),
+            };
+            plan.units.push(unit);
         }
 
-        let mut inline_ext_fns: Vec<usize> = inline_ext_set.iter().copied().collect();
-        inline_ext_fns.sort_by(|&a, &b| prog.fns[a].name.cmp(&prog.fns[b].name));
-
-        let own_count = own_fns.len();
-        let mut all_unit_fns = own_fns;
-        all_unit_fns.extend(inline_ext_fns);
-
-        let mut ext_fn_set: HashSet<usize> = HashSet::new();
-        let mut ext_imp_set: HashSet<usize> = HashSet::new();
-        for &fi in &all_unit_fns {
-            for &ref_idx in &direct_fn_refs[fi] {
-                if !own_set.contains(&ref_idx) {
-                    cross_cgu_fns.insert(ref_idx);
-                    if !inline_ext_set.contains(&ref_idx) {
-                        ext_fn_set.insert(ref_idx);
-                    }
-                }
-            }
-            for &im_idx in &direct_imp_refs[fi] {
-                ext_imp_set.insert(im_idx);
-            }
-        }
-        // Any `available_externally` helper also needs its authoritative home
-        // definition to have `hidden` linkage (fallback at -O0 or if not inlined).
-        for &ci in &inline_ext_set {
-            cross_cgu_fns.insert(ci);
-        }
-
-        let mut ext_fn_decls: Vec<usize> = ext_fn_set.into_iter().collect();
-        ext_fn_decls.sort_by(|&a, &b| {
-            let na = &tables.fn_llvm_names[prog.fns[a].name.as_str()];
-            let nb = &tables.fn_llvm_names[prog.fns[b].name.as_str()];
-            na.cmp(nb)
-        });
-
-        let mut ext_imp_decls: Vec<usize> = ext_imp_set.into_iter().collect();
-        ext_imp_decls.sort_by(|&a, &b| {
-            let na = &tables.fn_llvm_names[prog.imports[a].name.as_str()];
-            let nb = &tables.fn_llvm_names[prog.imports[b].name.as_str()];
-            na.cmp(nb)
-        });
-
-        plans.push(CguPlan {
-            id: cgu_id,
-            own_count,
-            all_unit_fns,
-            inline_ext_set,
-            ext_fn_decls,
-            ext_imp_decls,
-        });
-    }
-
-    // 2b. Assign a unique owning CGU & deterministic symbol name for every non-anonymous
-    //     storage global (`Global`, `ThreadLocal`, or named `Static`) so multi-CGU builds
-    //     preserve a single address identity across CGUs without collapsing into 1 CGU.
-    let mut shared_storage: HashMap<StorageKey, SharedStorageEntry> = HashMap::new();
-    for (cgu_idx, plan) in plans.iter().enumerate() {
-        for &fi in &plan.all_unit_fns[..plan.own_count] {
-            walk_core_expr(&prog.fns[fi].body, &mut |e| {
-                if let CoreExpr::Storage {
-                    scope,
-                    name,
-                    bytes,
-                    align,
-                    ..
-                } = e
-                {
-                    if !matches!(scope, CoreStorageScope::Static) || name.is_some() {
-                        let key = StorageKey {
-                            scope: StorageScopeKey::from(scope),
-                            name: name.clone(),
-                            bytes: bytes.clone(),
-                            align: (*align).max(1),
-                        };
-                        shared_storage.entry(key.clone()).or_insert_with(|| {
-                            let llvm_sym = make_shared_storage_sym(
-                                &key,
-                                opts.symbol_prefix.as_deref(),
-                            );
-                            SharedStorageEntry {
-                                owner_cgu: cgu_idx,
-                                multi_cgu: false,
-                                llvm_sym,
-                            }
-                        });
-                    }
-                }
-            });
-        }
-    }
-    if !shared_storage.is_empty() {
-        for (cgu_idx, plan) in plans.iter().enumerate() {
-            for &fi in &plan.all_unit_fns {
-                walk_core_expr(&prog.fns[fi].body, &mut |e| {
-                    if let CoreExpr::Storage {
-                        scope,
-                        name,
-                        bytes,
-                        align,
-                        ..
-                    } = e
-                    {
-                        if !matches!(scope, CoreStorageScope::Static) || name.is_some() {
-                            let key = StorageKey {
-                                scope: StorageScopeKey::from(scope),
-                                name: name.clone(),
-                                bytes: bytes.clone(),
-                                align: (*align).max(1),
-                            };
-                            if let Some(entry) = shared_storage.get_mut(&key) {
-                                if entry.owner_cgu != cgu_idx {
-                                    entry.multi_cgu = true;
-                                }
-                            }
-                        }
-                    }
+        // 3. Assign a unique owning CGU & deterministic symbol name for every non-anonymous
+        //    storage global (`Global`, `ThreadLocal`, or named `Static`) so multi-CGU builds
+        //    preserve a single address identity across CGUs without collapsing into 1 CGU.
+        let prefix = opts.symbol_prefix.as_deref().unwrap_or("");
+        for (owner, unit) in plan.units.iter().enumerate() {
+            for id in unit.fns[..unit.fn_count].iter().flat_map(|&fi| &facts[fi].storage) {
+                plan.shared_storage.entry(id).or_insert_with(|| {
+                    let is_shared = false;
+                    SharedStorage { owner, is_shared, symbol: shared_storage_symbol(id, prefix) }
                 });
             }
         }
+        for (i, unit) in plan.units.iter().enumerate() {
+            for id in unit.fns.iter().flat_map(|&fi| &facts[fi].storage) {
+                let storage = plan.shared_storage.get_mut(id).expect("its own unit uses it");
+                storage.is_shared |= storage.owner != i;
+            }
+        }
+        plan
     }
 
-    // 3. Emit all CGUs in parallel while preserving exact deterministic order.
-    let num_plans = plans.len();
-    let max_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(if cfg!(target_family = "wasm") { 1 } else { 4 })
-        .min(12)
-        .min(num_plans)
-        .max(1);
+    fn in_name_order<'n>(
+        &self,
+        found: HashSet<usize>,
+        name: impl Fn(usize) -> &'n str,
+    ) -> Vec<usize> {
+        let mut found: Vec<usize> = found.into_iter().collect();
+        found.sort_by_key(|&i| &self.tables.fn_llvm_names[name(i)]);
+        found
+    }
 
-    let shared_storage_opt = if shared_storage.is_empty() {
-        None
-    } else {
-        Some(&shared_storage)
-    };
+    /// For each unit, a digest of everything that decides what `emit` writes for it, apart from
+    /// target and options. `fn_keys` tell the same of the body of each function of the program.
+    pub fn keys(&self, fn_keys: &[Digest]) -> Vec<Digest> {
+        let numbers: Vec<usize> = (0..self.prog.fns.len()).collect();
+        let headers = in_parallel(&numbers, |&fi| {
+            let f = &self.prog.fns[fi];
+            let mut w = Writer::for_hash();
+            f.put(&mut w);
+            should_instrument_core_fn(f).put(&mut w);
+            self.tables.fn_llvm_names[f.name.as_str()].put(&mut w);
+            self.tables.c_abi_fns.contains(f.name.as_str()).put(&mut w);
+            digest(&w.out)
+        });
+        in_parallel(&self.units, |unit| {
+            let mut w = Writer::for_hash();
+            unit.id.put(&mut w);
+            self.is_whole.put(&mut w);
+            unit.fn_count.put(&mut w);
+            unit.fns.len().put(&mut w);
+            for (pos, &fi) in unit.fns.iter().enumerate() {
+                fn_keys[fi].put(&mut w);
+                headers[fi].put(&mut w);
+                w.str(self.linkage(unit, pos));
+                self.has_inline_hint(unit, pos).put(&mut w);
+            }
+            unit.fn_decls.len().put(&mut w);
+            unit.fn_decls.iter().for_each(|&fi| headers[fi].put(&mut w));
+            unit.imp_decls.len().put(&mut w);
+            unit.imp_decls.iter().for_each(|&i| self.prog.imports[i].put(&mut w));
+            let facts = || unit.fns.iter().map(|&fi| &self.facts[fi]);
+            let tables: BTreeSet<Name> = facts().flat_map(|facts| &facts.tables).copied().collect();
+            let tables: Vec<_> =
+                tables.iter().filter_map(|t| self.tables.dt_by_name.get(t.as_str())).collect();
+            tables.len().put(&mut w);
+            tables.into_iter().for_each(|table| table.put(&mut w));
+            let mut storage: Vec<_> = facts()
+                .flat_map(|facts| &facts.storage)
+                .filter_map(|id| Some((id.digest, self.shared_storage.get(id)?)))
+                .collect();
+            storage.sort_by_key(|(digest, _)| *digest);
+            storage.len().put(&mut w);
+            for (digest, storage) in storage {
+                digest.put(&mut w);
+                std::ptr::eq(unit, &self.units[storage.owner]).put(&mut w);
+                storage.is_shared.put(&mut w);
+            }
+            digest(&w.out)
+        })
+    }
 
-    let cgus: Vec<EmittedKernelCgu> = if max_threads <= 1 {
-        let mut out = Vec::with_capacity(num_plans);
-        for (cgu_idx, plan) in plans.iter().enumerate() {
-            let ir = emit_llvm_unit(
+    /// Whether the copy at `pos` in a unit is one that LLVM alone would find too large to inline.
+    fn has_inline_hint(&self, unit: &LlvmUnit, pos: usize) -> bool {
+        pos >= unit.fn_count && self.sole_caller_fns.contains(&unit.fns[pos])
+    }
+
+    /// Of the function at `pos` in a unit.
+    fn linkage(&self, unit: &LlvmUnit, pos: usize) -> &'static str {
+        let fi = unit.fns[pos];
+        if pos >= unit.fn_count {
+            "available_externally "
+        } else if self.prog.fns[fi].export {
+            ""
+        } else if self.cross_unit_fns.contains(&fi) {
+            "hidden "
+        } else {
+            "internal "
+        }
+    }
+
+    /// Write the text of a unit. The bodies of all its functions must be there.
+    pub fn emit(&self, unit: &LlvmUnit) -> Result<String, String> {
+        let Self { prog, tables, tgt, opts, .. } = self;
+        let is_wasm = tgt.wasm || tgt.triple.starts_with("wasm");
+
+        // Preserve guaranteed target features from `opts.static_cpu_features` through ThinLTO.
+        let baseline_features: Vec<String> = match opts.static_cpu_features {
+            Some(mask) => CPU_FEATURE_TABLE
+                .iter()
+                .filter(|row| tgt.feature_supported(row.name) && ((mask >> row.id) & 1) != 0)
+                .map(|row| row.name.to_string())
+                .collect(),
+            None => Vec::new(),
+        };
+
+        // Pre-intern all tables, storage globals, `!range` metadata, and DWARF metadata
+        // deterministically so per-function emission is completely read-only.
+        let mut unit_res = UnitResources::build(self, unit, is_wasm)?;
+
+        // Emit functions — in parallel when emitting a large monolithic unit!
+        let emit_fn = |&(pos, fi): &(usize, usize)| {
+                emit_single_fn(
                 prog,
-                &tables,
+                tables,
+                &unit_res,
                 tgt,
                 opts,
-                &plan.id,
-                &plan.all_unit_fns,
-                &plan.inline_ext_set,
-                &sole_caller_hint,
-                &cross_cgu_fns,
-                &plan.ext_fn_decls,
-                &plan.ext_imp_decls,
-                false,
-                Some(cgu_idx),
-                shared_storage_opt,
-            )?;
-            out.push(EmittedKernelCgu {
-                id: plan.id.clone(),
-                ir,
-                fn_count: plan.own_count,
-            });
-        }
-        out
-    } else {
-        let chunk_sz = (num_plans + max_threads - 1) / max_threads;
-        let tables_ref = &tables;
-        let cross_ref = &cross_cgu_fns;
-        let hint_ref = &sole_caller_hint;
-        let indexed_plans: Vec<(usize, &CguPlan)> = plans.iter().enumerate().collect();
-        let mut chunk_results: Vec<Result<Vec<EmittedKernelCgu>, String>> =
-            Vec::with_capacity(max_threads);
+                &baseline_features,
+                &prog.fns[fi],
+                unit_res.fn_di_scopes[pos],
+                self.linkage(unit, pos),
+                self.has_inline_hint(unit, pos),
+            )
+        };
+        let numbered: Vec<(usize, usize)> = unit.fns.iter().copied().enumerate().collect();
+        let fn_results: Vec<_> = if self.is_whole {
+            in_parallel(&numbered, emit_fn)
+        } else {
+            numbered.iter().map(emit_fn).collect()
+        };
+        let fn_results = fn_results.into_iter().collect::<Result<Vec<_>, _>>()?;
 
-        std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for chunk in indexed_plans.chunks(chunk_sz) {
-                let h = std::thread::Builder::new()
-                    .name("bedrock-llvm-cgu".into())
-                    .stack_size(16 * 1024 * 1024)
-                    .spawn_scoped(s, move || -> Result<Vec<EmittedKernelCgu>, String> {
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for &(cgu_idx, plan) in chunk {
-                            let ir = emit_llvm_unit(
-                                prog,
-                                tables_ref,
-                                tgt,
-                                opts,
-                                &plan.id,
-                                &plan.all_unit_fns,
-                                &plan.inline_ext_set,
-                                hint_ref,
-                                cross_ref,
-                                &plan.ext_fn_decls,
-                                &plan.ext_imp_decls,
-                                false,
-                                Some(cgu_idx),
-                                shared_storage_opt,
-                            )?;
-                            local.push(EmittedKernelCgu {
-                                id: plan.id.clone(),
-                                ir,
-                                fn_count: plan.own_count,
-                            });
-                        }
-                        Ok(local)
-                    })
-                    .expect("failed to spawn LLVM CGU emitter thread");
-                handles.push(h);
+        // Merge intrinsic/helper usage deterministically across all functions in this CGU.
+        let mut used_trap = false;
+        let mut used_memcpy = false;
+        let mut used_intrinsics: BTreeMap<String, String> = BTreeMap::new();
+        let mut est_body_bytes = 0usize;
+        for fr in &fn_results {
+            used_trap |= fr.used_trap;
+            used_memcpy |= fr.used_memcpy;
+            est_body_bytes += fr.ir.len() + 1;
+            for (k, v) in &fr.used_intrinsics {
+                used_intrinsics.entry(k.clone()).or_insert_with(|| v.clone());
             }
-            for h in handles {
-                chunk_results.push(
-                    h.join()
-                        .map_err(|_| "LLVM CGU emitter thread panicked".to_string())
-                        .and_then(|r| r),
-                );
-            }
-        });
-
-        let mut out = Vec::with_capacity(num_plans);
-        for res in chunk_results {
-            out.extend(res?);
         }
-        out
-    };
 
-    let total_ir_lines: usize = cgus
-        .iter()
-        .map(|c| c.ir.bytes().filter(|&b| b == b'\n').count())
-        .sum();
+        // Avoid duplicating `@memcmp` if the program already explicitly declared it as an import.
+        let imp_names_declared: HashSet<&str> = unit.imp_decls
+            .iter()
+            .map(|&idx| prog.imports[idx].name.as_str())
+            .collect();
+        if imp_names_declared.contains("memcmp") {
+            used_intrinsics.remove("@memcmp");
+        }
 
-    Ok(EmittedKernelProgram {
-        cgus,
-        needed_runtime_syms,
-        total_ir_lines,
-    })
+        let mut ir = String::with_capacity(est_body_bytes + 1024);
+
+        // Deterministic `source_filename` for PGO profile matching across builds.
+        let _ = writeln!(ir, "source_filename = \"bedrock_cgu_{}\"", escape_md_str(&unit.id));
+        if !tgt.datalayout.is_empty() {
+            let _ = writeln!(ir, "target datalayout = \"{}\"", escape_md_str(&tgt.datalayout));
+        }
+        if !tgt.triple.is_empty() {
+            let _ = writeln!(ir, "target triple = \"{}\"", escape_md_str(&tgt.triple));
+        }
+        ir.push('\n');
+
+        // Constant tables and global/TLS storage definitions.
+        for def in &unit_res.global_defs {
+            ir.push_str(def);
+            ir.push('\n');
+        }
+
+        // External C import declarations.
+        let use_c_ext = target_uses_c_small_int_ext(tgt);
+        for &imp_idx in &unit.imp_decls {
+            let decl = format_import_decl(&prog.imports[imp_idx], tables, opts.ub_attrs, use_c_ext);
+            ir.push_str(&decl);
+            ir.push('\n');
+        }
+
+        // Cross-CGU internal Bedrock function declarations.
+        for &ef_idx in &unit.fn_decls {
+            let decl = format_extern_fn_decl(
+                &prog.fns[ef_idx],
+                tables,
+                tgt,
+                is_wasm,
+                opts.ub_attrs,
+                use_c_ext,
+                opts.coverage_guided,
+            );
+            ir.push_str(&decl);
+            ir.push('\n');
+        }
+
+        if opts.coverage_guided {
+            ir.push_str("@__bedrock_cov_map = external global [65536 x i8]\n");
+            ir.push_str("@__bedrock_cov_prev = external global i32\n");
+            ir.push_str("declare void @bedrock_cov_cmp(i32, i64, i64) nounwind\n");
+        }
+
+        // Used LLVM intrinsics and private scalar fallback helpers.
+        if used_trap {
+            ir.push_str("declare void @llvm.trap()\n");
+        }
+        if used_memcpy {
+            ir.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
+        }
+        for decl in used_intrinsics.values() {
+            ir.push_str(decl);
+            ir.push('\n');
+        }
+        if !unit.imp_decls.is_empty()
+            || !unit.fn_decls.is_empty()
+            || used_trap
+            || used_memcpy
+            || !used_intrinsics.is_empty()
+        {
+            ir.push('\n');
+        }
+
+        // Function definitions.
+        for fr in &fn_results {
+            ir.push_str(&fr.ir);
+            ir.push('\n');
+        }
+
+        // DWARF module flags + all emitted metadata nodes (`!range` and `!dbg`).
+        if opts.debug {
+            let flag_dwarf = unit_res.new_md("!{i32 2, !\"Dwarf Version\", i32 4}".to_string());
+            let flag_di = unit_res.new_md("!{i32 2, !\"Debug Info Version\", i32 3}".to_string());
+            let cu_id = unit_res.di_cu_id.unwrap();
+            let _ = writeln!(ir, "!llvm.dbg.cu = !{{!{}}}", cu_id);
+            let _ = writeln!(ir, "!llvm.module.flags = !{{!{}, !{}}}", flag_dwarf, flag_di);
+        }
+        if !unit_res.md_defs.is_empty() {
+            ir.push('\n');
+            for md in &unit_res.md_defs {
+                ir.push_str(md);
+                ir.push('\n');
+            }
+        }
+
+        Ok(ir)
+    }
 }
 
 // ============================================================================
@@ -863,7 +865,7 @@ impl<'a> ProgramNameTables<'a> {
         }
     }
 
-    fn build(prog: &'a CoreProg, opts: &LlvmEmitOptions) -> Self {
+    fn build(prog: &'a CoreProg, facts: &[BodyFacts], opts: &LlvmEmitOptions) -> Self {
         // Under ASan (`--sanitize=address|address-undefined|fuzzer`), LLVM's fake-stack
         // instrumentation emits 32B stack realignment + conditional dynamic allocas, causing
         // AArch64 to assign callee-saved `x19` as the frame base pointer; Apple LLVM's AArch64
@@ -892,16 +894,8 @@ impl<'a> ProgramNameTables<'a> {
 
         // Functions whose address is taken via `CoreAtom::FnPtr` MUST retain the C calling
         // convention; all other non-exported Bedrock functions use `fastcc`.
-        let mut addr_taken: HashSet<&'a str> = HashSet::new();
-        for f in &prog.fns {
-            walk_core_expr(&f.body, &mut |x| {
-                if let CoreExpr::Atom(CoreAtom::FnPtr(name)) = x {
-                    if let Some((&k, _)) = fn_idx_by_name.get_key_value(name.as_str()) {
-                        addr_taken.insert(k);
-                    }
-                }
-            });
-        }
+        let addr_taken: HashSet<&str> =
+            facts.iter().flat_map(|facts| &facts.fn_ptrs).map(|name| name.as_str()).collect();
 
         let mut fastcc_fns: HashSet<&'a str> = HashSet::with_capacity(prog.fns.len());
         let mut c_abi_fns: HashSet<&'a str> = HashSet::new();
@@ -977,41 +971,43 @@ impl<'a> ProgramNameTables<'a> {
             allow_preserve_none,
         }
     }
+
+    /// The functions, and the C functions, that a function with these facts refers to.
+    fn refs(&self, facts: &BodyFacts) -> (Vec<usize>, Vec<usize>) {
+        let known = |names: &HashMap<&str, usize>, name: &Name| names.get(name.as_str()).copied();
+        let tables = facts.tables.iter().filter_map(|name| self.dt_by_name.get(name.as_str()));
+        let entries = tables.flat_map(|dt| &dt.entries).map(|entry| Name::new(entry));
+        let direct = facts.calls.iter().chain(&facts.fn_ptrs).copied();
+        let fns = direct.chain(entries).filter_map(|name| known(&self.fn_idx_by_name, &name));
+        let is_c = |name: &&Name| !self.fn_idx_by_name.contains_key(name.as_str());
+        let c_ptrs = facts.fn_ptrs.iter().filter(is_c);
+        let imports = facts.c_calls.iter().chain(c_ptrs);
+        let imports = imports.filter_map(|name| known(&self.imp_idx_by_name, name));
+        let sorted = |mut found: Vec<usize>| {
+            found.sort_unstable();
+            found.dedup();
+            found
+        };
+        (sorted(fns.collect()), sorted(imports.collect()))
+    }
 }
 
 // ============================================================================
 // Multi-CGU Partitioning & Reference Collection
 // ============================================================================
 
-struct SharedStorageEntry {
-    owner_cgu: usize,
-    multi_cgu: bool,
-    llvm_sym: String,
+struct SharedStorage {
+    /// The unit that defines it.
+    owner: usize,
+    /// Whether another unit uses it too.
+    is_shared: bool,
+    symbol: String,
 }
 
-fn make_shared_storage_sym(key: &StorageKey, symbol_prefix: Option<&str>) -> String {
-    let mut h = Sha256::new();
-    h.update(&[match key.scope {
-        StorageScopeKey::Static => 0u8,
-        StorageScopeKey::ThreadLocal => 1u8,
-        StorageScopeKey::Global => 2u8,
-    }]);
-    if let Some(ref n) = key.name {
-        h.update(n.as_bytes());
-    }
-    h.update(&[0xff]);
-    h.update(&key.bytes);
-    h.update(&(key.align as u64).to_le_bytes());
-    let dig = h.finalize();
-    let hex16: String = dig[..8].iter().map(|b| format!("{:02x}", b)).collect();
-    let pfx = symbol_prefix.unwrap_or("");
-    let tag = key
-        .name
-        .as_deref()
-        .map(sanitize_ident)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "anon".to_string());
-    format!("@__bk_s_{}{}_{}", pfx, tag, hex16)
+fn shared_storage_symbol(id: &StorageId, prefix: &str) -> String {
+    let tag = id.name.as_deref().filter(|name| !name.is_empty());
+    let tag = tag.map_or_else(|| "anon".to_string(), sanitize_ident);
+    format!("@__bk_s_{prefix}{tag}_{}", to_hex(&id.digest[..8]))
 }
 
 fn fn_bucket_hash(name: &str) -> u32 {
@@ -1027,7 +1023,7 @@ fn fn_bucket_hash(name: &str) -> u32 {
 /// can inline and eliminate dead internal stubs without cross-CGU calls.
 fn partition_fns_into_cgus(
     fns: &[CoreFn],
-    direct_fn_refs: &[Vec<usize>],
+    refs: &[(Vec<usize>, Vec<usize>)],
     max_fns_per_cgu: usize,
 ) -> Vec<(String, Vec<usize>)> {
     const NONE: usize = usize::MAX;
@@ -1036,7 +1032,7 @@ fn partition_fns_into_cgus(
 
     // Find the unique external caller (if any) for each non-exported function.
     let mut sole_caller: Vec<usize> = vec![NONE; n];
-    for (caller, callees) in direct_fn_refs.iter().enumerate() {
+    for (caller, (callees, _)) in refs.iter().enumerate() {
         for &callee in callees {
             if callee == caller || fns[callee].export {
                 continue;
@@ -1157,55 +1153,20 @@ fn partition_fns_into_cgus(
     cgus
 }
 
-fn collect_expr_refs(e: &CoreExpr, tables: &ProgramNameTables<'_>) -> (HashSet<usize>, HashSet<usize>) {
-    let mut fn_refs = HashSet::new();
-    let mut imp_refs = HashSet::new();
-    walk_core_expr(e, &mut |x| match x {
-        CoreExpr::Call { fn_name, .. } => {
-            if let Some(&idx) = tables.fn_idx_by_name.get(fn_name.as_str()) {
-                fn_refs.insert(idx);
-            }
-        }
-        CoreExpr::Dispatch { table, .. } => {
-            if let Some(dt) = tables.dt_by_name.get(table.as_str()) {
-                for entry in &dt.entries {
-                    if let Some(&idx) = tables.fn_idx_by_name.get(entry.as_str()) {
-                        fn_refs.insert(idx);
-                    }
-                }
-            }
-        }
-        CoreExpr::CallC { fn_name, .. } => {
-            if let Some(&idx) = tables.imp_idx_by_name.get(fn_name.as_str()) {
-                imp_refs.insert(idx);
-            }
-        }
-        CoreExpr::Atom(CoreAtom::FnPtr(name)) => {
-            if let Some(&idx) = tables.fn_idx_by_name.get(name.as_str()) {
-                fn_refs.insert(idx);
-            } else if let Some(&idx) = tables.imp_idx_by_name.get(name.as_str()) {
-                imp_refs.insert(idx);
-            }
-        }
-        _ => {}
-    });
-    (fn_refs, imp_refs)
-}
-
 // ============================================================================
 // Unit-Scoped Deterministic Resources (Tables, Storage, !range & DWARF MD)
 // ============================================================================
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum TableKey {
-    Ints(CoreType, Vec<i128>),
+enum TableKey<'a> {
+    Ints(CoreType, &'a [i128]),
     Floats(Vec<u64>),
 }
 
-impl TableKey {
-    fn from_table(ty: CoreType, data: &CoreTableData) -> Self {
+impl<'a> TableKey<'a> {
+    fn from_table(ty: CoreType, data: &'a CoreTableData) -> Self {
         match data {
-            CoreTableData::Ints(vs) => TableKey::Ints(ty, vs.clone()),
+            CoreTableData::Ints(vs) => TableKey::Ints(ty, vs),
             CoreTableData::Floats(vs) => {
                 TableKey::Floats(vs.iter().map(|v| v.to_bits()).collect())
             }
@@ -1214,33 +1175,16 @@ impl TableKey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum StorageScopeKey {
-    Static,
-    ThreadLocal,
-    Global,
-}
-
-impl From<&CoreStorageScope> for StorageScopeKey {
-    fn from(s: &CoreStorageScope) -> Self {
-        match s {
-            CoreStorageScope::Static => StorageScopeKey::Static,
-            CoreStorageScope::ThreadLocal => StorageScopeKey::ThreadLocal,
-            CoreStorageScope::Global => StorageScopeKey::Global,
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct StorageKey {
-    scope: StorageScopeKey,
-    name: Option<String>,
-    bytes: Vec<u8>,
+struct StorageKey<'a> {
+    scope: CoreStorageScope,
+    name: Option<&'a str>,
+    bytes: &'a [u8],
     align: usize,
 }
 
-struct UnitResources {
-    tables: HashMap<TableKey, String>,
-    storage: HashMap<StorageKey, String>,
+struct UnitResources<'a> {
+    tables: HashMap<TableKey<'a>, String>,
+    storage: HashMap<StorageKey<'a>, String>,
     dispatch_tables: HashMap<String, String>,
     global_defs: Vec<String>,
 
@@ -1256,17 +1200,11 @@ struct UnitResources {
     fn_di_scopes: Vec<Option<usize>>,
 }
 
-impl UnitResources {
-    fn build(
-        prog: &CoreProg,
-        tables: &ProgramNameTables<'_>,
-        unit_fns: &[usize],
-        tgt: &BuildTarget,
-        opts: &LlvmEmitOptions,
-        cgu_idx: Option<usize>,
-        shared_storage: Option<&HashMap<StorageKey, SharedStorageEntry>>,
-        is_wasm: bool,
-    ) -> Result<Self, String> {
+impl<'a> UnitResources<'a> {
+    fn build(plan: &LlvmPlan<'a>, unit: &LlvmUnit, is_wasm: bool) -> Result<Self, String> {
+        let LlvmPlan { prog, tables, tgt, opts, .. } = plan;
+        let prog: &'a CoreProg = prog;
+        let unit_fns = &unit.fns;
         let mut res = Self {
             tables: HashMap::new(),
             storage: HashMap::new(),
@@ -1306,7 +1244,7 @@ impl UnitResources {
         // and DWARF subprogram/location metadata across `unit_fns` so per-function emission
         // is completely read-only and safe to parallelize with `std::thread::scope`.
         for &fi in unit_fns {
-            let f = &prog.fns[fi];
+            let f: &'a CoreFn = &prog.fns[fi];
             let fn_scope = if opts.debug {
                 let llvm_name = &tables.fn_llvm_names[f.name.as_str()];
                 let esc = escape_md_str(llvm_name);
@@ -1403,12 +1341,14 @@ impl UnitResources {
                         ..
                     } => {
                         res.intern_storage(
-                            scope,
-                            name.as_deref(),
-                            bytes,
-                            *align,
-                            cgu_idx,
-                            shared_storage,
+                            StorageKey {
+                                scope: *scope,
+                                name: name.as_deref(),
+                                bytes,
+                                align: (*align).max(1),
+                            },
+                            plan,
+                            unit,
                             is_wasm,
                         );
                     }
@@ -1496,7 +1436,7 @@ impl UnitResources {
     fn intern_table(
         &mut self,
         ty: CoreType,
-        data: &CoreTableData,
+        data: &'a CoreTableData,
         ptr_size: usize,
     ) -> Result<String, String> {
         let key = TableKey::from_table(ty, data);
@@ -1549,33 +1489,27 @@ impl UnitResources {
         Ok(name)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn intern_storage(
         &mut self,
-        scope: &CoreStorageScope,
-        id: Option<&str>,
-        bytes: &[u8],
-        align: usize,
-        cgu_idx: Option<usize>,
-        shared_storage: Option<&HashMap<StorageKey, SharedStorageEntry>>,
+        key: StorageKey<'a>,
+        plan: &LlvmPlan,
+        unit: &LlvmUnit,
         is_wasm: bool,
     ) -> String {
-        let eff_align = align.max(1);
-        let key = StorageKey {
-            scope: StorageScopeKey::from(scope),
-            name: id.map(|s| s.to_string()),
-            bytes: bytes.to_vec(),
-            align: eff_align,
-        };
+        let StorageKey { scope, name: id, bytes, align: eff_align } = key;
         if let Some(sym) = self.storage.get(&key) {
             return sym.clone();
         }
-        if let Some(entry) = shared_storage.and_then(|m| m.get(&key)) {
-            let name = entry.llvm_sym.clone();
+        let has_identity = id.is_some() || scope != CoreStorageScope::Static;
+        let shared = (has_identity && !plan.is_whole)
+            .then(|| plan.shared_storage.get(&StorageId::new(&scope, id, bytes, eff_align)))
+            .flatten();
+        if let Some(entry) = shared {
+            let name = entry.symbol.clone();
             let vis = if is_wasm { "hidden " } else { "dso_local hidden " };
-            if cgu_idx == Some(entry.owner_cgu) {
+            if std::ptr::eq(unit, &plan.units[entry.owner]) {
                 let init = format_llvm_byte_array(bytes);
-                let decl = if entry.multi_cgu {
+                let decl = if entry.is_shared {
                     let kind = match scope {
                         CoreStorageScope::ThreadLocal => "thread_local global",
                         CoreStorageScope::Global => "global",
@@ -1649,7 +1583,11 @@ impl UnitResources {
         name
     }
 
-    fn lookup_table(&self, ty: CoreType, data: &CoreTableData) -> Result<&str, String> {
+    fn lookup_table<'k>(
+        &'k self,
+        ty: CoreType,
+        data: &'k CoreTableData,
+    ) -> Result<&'k str, String> {
         let key = TableKey::from_table(ty, data);
         self.tables
             .get(&key)
@@ -1657,19 +1595,14 @@ impl UnitResources {
             .ok_or_else(|| "internal error: table not pre-interned".to_string())
     }
 
-    fn lookup_storage(
-        &self,
+    fn lookup_storage<'k>(
+        &'k self,
         scope: &CoreStorageScope,
-        id: Option<&str>,
-        bytes: &[u8],
+        id: Option<&'k str>,
+        bytes: &'k [u8],
         align: usize,
-    ) -> Result<&str, String> {
-        let key = StorageKey {
-            scope: StorageScopeKey::from(scope),
-            name: id.map(|s| s.to_string()),
-            bytes: bytes.to_vec(),
-            align: align.max(1),
-        };
+    ) -> Result<&'k str, String> {
+        let key = StorageKey { scope: *scope, name: id, bytes, align: align.max(1) };
         self.storage
             .get(&key)
             .map(|s| s.as_str())
@@ -1792,7 +1725,7 @@ struct FnEmitResult {
 struct FnEmitter<'a> {
     prog: &'a CoreProg,
     tables: &'a ProgramNameTables<'a>,
-    unit: &'a UnitResources,
+    unit: &'a UnitResources<'a>,
     tgt: &'a BuildTarget,
     opts: &'a LlvmEmitOptions,
     is_x86: bool,
@@ -1891,14 +1824,18 @@ fn match_bit_clear<'a>(
     check_pair(lhs, rhs).or_else(|| check_pair(rhs, lhs))
 }
 
-fn expr_uses_any_var(e: &CoreExpr, vars: &HashSet<String>) -> bool {
-    if vars.is_empty() {
+fn expr_uses_any_nibble_var(
+    e: &CoreExpr,
+    vars: &HashSet<String>,
+    sub1_of: &HashMap<String, String>,
+) -> bool {
+    if vars.is_empty() && sub1_of.is_empty() {
         return false;
     }
     let mut found = false;
     walk_core_expr(e, &mut |sub| {
         if let CoreExpr::Atom(CoreAtom::Var(v, _)) = sub {
-            if vars.contains(v) {
+            if vars.contains(v) || sub1_of.contains_key(v) {
                 found = true;
             }
         }
@@ -3489,7 +3426,9 @@ impl<'a> FnEmitter<'a> {
             }
 
             CoreExpr::Assume { cond, loc } => {
-                if self.opts.ub_attrs && !expr_uses_any_var(cond, &self.nibble_vars) {
+                if self.opts.ub_attrs
+                    && !expr_uses_any_nibble_var(cond, &self.nibble_vars, &self.nibble_sub1_of)
+                {
                     if let Some(cv) = self.emit_scalar(cond)? {
                         self.use_intrinsic("@llvm.assume", "declare void @llvm.assume(i1)");
                         self.emit(format!("call void @llvm.assume(i1 {})", cv), Some(loc));
@@ -5804,7 +5743,7 @@ fn emit_single_fn(
     fn_attrs.push("nounwind".to_string());
     if opts.ub_attrs {
         fn_attrs.push("mustprogress".to_string());
-        if !emitter.cov_instrument {
+        if !opts.coverage_guided {
             if let Some(mem) = f.attrs.memory {
                 fn_attrs.push(memory_attr_to_llvm(mem).to_string());
             }
@@ -6078,7 +6017,7 @@ fn format_extern_fn_decl(
         ""
     };
     let ef_cc = tables.fn_cc_prefix(ef, tgt);
-    let ef_fn_attrs = if ub_attrs && !(coverage_guided && should_instrument_core_fn(ef)) {
+    let ef_fn_attrs = if ub_attrs && !coverage_guided {
         match ef.attrs.memory {
             Some(mem) => format!("nounwind {}", memory_attr_to_llvm(mem)),
             None => "nounwind".to_string(),
@@ -6100,264 +6039,6 @@ fn format_extern_fn_decl(
 }
 
 // ============================================================================
-// Single Compilation Unit (CGU) Assembly
-// ============================================================================
-
-#[allow(clippy::too_many_arguments)]
-fn emit_llvm_unit(
-    prog: &CoreProg,
-    tables: &ProgramNameTables<'_>,
-    tgt: &BuildTarget,
-    opts: &LlvmEmitOptions,
-    unit_id: &str,
-    unit_fns: &[usize],
-    inline_ext_set: &HashSet<usize>,
-    sole_caller_hint: &HashSet<usize>,
-    cross_cgu_fns: &HashSet<usize>,
-    extern_fn_decls: &[usize],
-    extern_imp_decls: &[usize],
-    monolithic: bool,
-    cgu_idx: Option<usize>,
-    shared_storage: Option<&HashMap<StorageKey, SharedStorageEntry>>,
-) -> Result<String, String> {
-    let is_wasm = tgt.wasm || tgt.triple.starts_with("wasm");
-
-    // Preserve guaranteed target features from `opts.static_cpu_features` through ThinLTO.
-    let baseline_features: Vec<String> = match opts.static_cpu_features {
-        Some(mask) => CPU_FEATURE_TABLE
-            .iter()
-            .filter(|row| tgt.feature_supported(row.name) && ((mask >> row.id) & 1) != 0)
-            .map(|row| row.name.to_string())
-            .collect(),
-        None => Vec::new(),
-    };
-
-    // Pre-intern all tables, storage globals, `!range` metadata, and DWARF metadata
-    // deterministically so per-function emission is completely read-only.
-    let mut unit_res = UnitResources::build(
-        prog,
-        tables,
-        unit_fns,
-        tgt,
-        opts,
-        cgu_idx,
-        shared_storage,
-        is_wasm,
-    )?;
-
-    let linkage_for = |fi: usize| -> &'static str {
-        let f = &prog.fns[fi];
-        if monolithic {
-            if f.export { "" } else { "internal " }
-        } else if inline_ext_set.contains(&fi) {
-            "available_externally "
-        } else if f.export {
-            ""
-        } else if cross_cgu_fns.contains(&fi) {
-            "hidden "
-        } else {
-            "internal "
-        }
-    };
-
-    // Emit functions — parallelize across threads when emitting a large monolithic unit!
-    let has_threads = !cfg!(target_family = "wasm");
-    let fn_results: Vec<FnEmitResult> = if has_threads && monolithic && unit_fns.len() >= 32 {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(12)
-            .min(unit_fns.len())
-            .max(1);
-        let chunk_sz = (unit_fns.len() + threads - 1) / threads;
-        let unit_ref = &unit_res;
-        let baseline_ref = &baseline_features;
-        let indexed: Vec<(usize, usize)> = unit_fns.iter().copied().enumerate().collect();
-        let mut chunk_outs: Vec<Result<Vec<FnEmitResult>, String>> = Vec::with_capacity(threads);
-
-        std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for chunk in indexed.chunks(chunk_sz) {
-                let h = std::thread::Builder::new()
-                    .name("bedrock-llvm-fn".into())
-                    .stack_size(16 * 1024 * 1024)
-                    .spawn_scoped(s, move || -> Result<Vec<FnEmitResult>, String> {
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for &(pos, fi) in chunk {
-                            let f = &prog.fns[fi];
-                            let lk = if f.export { "" } else { "internal " };
-                            local.push(emit_single_fn(
-                                prog,
-                                tables,
-                                unit_ref,
-                                tgt,
-                                opts,
-                                baseline_ref,
-                                f,
-                                unit_ref.fn_di_scopes[pos],
-                                lk,
-                                false,
-                            )?);
-                        }
-                        Ok(local)
-                    })
-                    .expect("failed to spawn LLVM fn emitter thread");
-                handles.push(h);
-            }
-            for h in handles {
-                chunk_outs.push(
-                    h.join()
-                        .map_err(|_| "LLVM fn emitter thread panicked".to_string())
-                        .and_then(|r| r),
-                );
-            }
-        });
-
-        let mut all = Vec::with_capacity(unit_fns.len());
-        for r in chunk_outs {
-            all.extend(r?);
-        }
-        all
-    } else {
-        let mut all = Vec::with_capacity(unit_fns.len());
-        for (pos, &fi) in unit_fns.iter().enumerate() {
-            let f = &prog.fns[fi];
-            let lk = linkage_for(fi);
-            let hint = !monolithic
-                && inline_ext_set.contains(&fi)
-                && sole_caller_hint.contains(&fi);
-            all.push(emit_single_fn(
-                prog,
-                tables,
-                &unit_res,
-                tgt,
-                opts,
-                &baseline_features,
-                f,
-                unit_res.fn_di_scopes[pos],
-                lk,
-                hint,
-            )?);
-        }
-        all
-    };
-
-    // Merge intrinsic/helper usage deterministically across all functions in this CGU.
-    let mut used_trap = false;
-    let mut used_memcpy = false;
-    let mut used_intrinsics: BTreeMap<String, String> = BTreeMap::new();
-    let mut est_body_bytes = 0usize;
-    for fr in &fn_results {
-        used_trap |= fr.used_trap;
-        used_memcpy |= fr.used_memcpy;
-        est_body_bytes += fr.ir.len() + 1;
-        for (k, v) in &fr.used_intrinsics {
-            used_intrinsics.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-    }
-
-    // Avoid duplicating `@memcmp` if the program already explicitly declared it as an import.
-    let imp_names_declared: HashSet<&str> = extern_imp_decls
-        .iter()
-        .map(|&idx| prog.imports[idx].name.as_str())
-        .collect();
-    if imp_names_declared.contains("memcmp") {
-        used_intrinsics.remove("@memcmp");
-    }
-
-    let mut ir = String::with_capacity(est_body_bytes + 1024);
-
-    // Deterministic `source_filename` for PGO profile matching across builds.
-    let _ = writeln!(ir, "source_filename = \"bedrock_cgu_{}\"", escape_md_str(unit_id));
-    if !tgt.datalayout.is_empty() {
-        let _ = writeln!(ir, "target datalayout = \"{}\"", escape_md_str(&tgt.datalayout));
-    }
-    if !tgt.triple.is_empty() {
-        let _ = writeln!(ir, "target triple = \"{}\"", escape_md_str(&tgt.triple));
-    }
-    ir.push('\n');
-
-    // Constant tables and global/TLS storage definitions.
-    for def in &unit_res.global_defs {
-        ir.push_str(def);
-        ir.push('\n');
-    }
-
-    // External C import declarations.
-    let use_c_ext = target_uses_c_small_int_ext(tgt);
-    for &imp_idx in extern_imp_decls {
-        let decl = format_import_decl(&prog.imports[imp_idx], tables, opts.ub_attrs, use_c_ext);
-        ir.push_str(&decl);
-        ir.push('\n');
-    }
-
-    // Cross-CGU internal Bedrock function declarations.
-    for &ef_idx in extern_fn_decls {
-        let decl = format_extern_fn_decl(
-            &prog.fns[ef_idx],
-            tables,
-            tgt,
-            is_wasm,
-            opts.ub_attrs,
-            use_c_ext,
-            opts.coverage_guided,
-        );
-        ir.push_str(&decl);
-        ir.push('\n');
-    }
-
-    if opts.coverage_guided {
-        ir.push_str("@__bedrock_cov_map = external global [65536 x i8]\n");
-        ir.push_str("@__bedrock_cov_prev = external global i32\n");
-        ir.push_str("declare void @bedrock_cov_cmp(i32, i64, i64) nounwind\n");
-    }
-
-    // Used LLVM intrinsics and private scalar fallback helpers.
-    if used_trap {
-        ir.push_str("declare void @llvm.trap()\n");
-    }
-    if used_memcpy {
-        ir.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
-    }
-    for decl in used_intrinsics.values() {
-        ir.push_str(decl);
-        ir.push('\n');
-    }
-    if !extern_imp_decls.is_empty()
-        || !extern_fn_decls.is_empty()
-        || used_trap
-        || used_memcpy
-        || !used_intrinsics.is_empty()
-    {
-        ir.push('\n');
-    }
-
-    // Function definitions.
-    for fr in &fn_results {
-        ir.push_str(&fr.ir);
-        ir.push('\n');
-    }
-
-    // DWARF module flags + all emitted metadata nodes (`!range` and `!dbg`).
-    if opts.debug {
-        let flag_dwarf = unit_res.new_md("!{i32 2, !\"Dwarf Version\", i32 4}".to_string());
-        let flag_di = unit_res.new_md("!{i32 2, !\"Debug Info Version\", i32 3}".to_string());
-        let cu_id = unit_res.di_cu_id.unwrap();
-        let _ = writeln!(ir, "!llvm.dbg.cu = !{{!{}}}", cu_id);
-        let _ = writeln!(ir, "!llvm.module.flags = !{{!{}, !{}}}", flag_dwarf, flag_di);
-    }
-    if !unit_res.md_defs.is_empty() {
-        ir.push('\n');
-        for md in &unit_res.md_defs {
-            ir.push_str(md);
-            ir.push('\n');
-        }
-    }
-
-    Ok(ir)
-}
-
-// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -6367,6 +6048,10 @@ mod tests {
     use crate::kernel::ast::ImportCAttrs;
     use crate::kernel::core_ir::CoreFnAttrs;
     use std::sync::Arc;
+
+    fn ir_lines(program: &EmittedKernelProgram) -> usize {
+        program.cgus.iter().map(|cgu| cgu.ir.lines().count()).sum()
+    }
 
     fn test_loc(file: &str, line: u32, col: u32) -> Loc {
         Loc {
@@ -6444,7 +6129,7 @@ mod tests {
                     export: false,
                     params: vec![("x".into(), CoreType::I64)],
                     ret_types: vec![CoreType::I64],
-                    body: CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64)),
+                    body: CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64)).into(),
                     loc: loc.clone(),
                     attrs: CoreFnAttrs::default(),
                 },
@@ -6456,7 +6141,7 @@ mod tests {
                     body: CoreExpr::Begin {
                         exprs: vec![],
                         loc: loc.clone(),
-                    },
+                    }.into(),
                     loc: loc.clone(),
                     attrs: CoreFnAttrs::default(),
                 },
@@ -6477,7 +6162,7 @@ mod tests {
                         }),
                         body: Box::new(CoreExpr::Atom(CoreAtom::FnPtr("cb-fn".into()))),
                         loc: loc.clone(),
-                    },
+                    }.into(),
                     loc,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -6536,7 +6221,7 @@ mod tests {
                     }),
                     tys: vec![CoreType::I1, CoreType::I8],
                     loc: loc.clone(),
-                },
+                }.into(),
                 loc,
                 attrs: CoreFnAttrs::default(),
             }],
@@ -6718,7 +6403,7 @@ mod tests {
                         loc: loc.clone(),
                     }),
                     loc: loc.clone(),
-                },
+                }.into(),
                 loc,
                 attrs,
             }],
@@ -6783,7 +6468,7 @@ mod tests {
                         lhs: Box::new(CoreExpr::Atom(CoreAtom::Var("s".into(), CoreType::I64))),
                         rhs: Box::new(CoreExpr::Atom(CoreAtom::Var("w".into(), CoreType::I64))),
                         loc: loc.clone(),
-                    },
+                    }.into(),
                     loc: loc.clone(),
                     attrs: crc_attrs,
                 },
@@ -6813,7 +6498,7 @@ mod tests {
                             loc: loc.clone(),
                         }),
                         loc: loc.clone(),
-                    },
+                    }.into(),
                     loc,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -6854,7 +6539,7 @@ mod tests {
                     export: false,
                     params: vec![("x".into(), CoreType::I64)],
                     ret_types: vec![CoreType::I64],
-                    body: CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64)),
+                    body: CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64)).into(),
                     loc: loc_a.clone(),
                     attrs: inline_attrs,
                 },
@@ -6863,7 +6548,7 @@ mod tests {
                     export: false,
                     params: vec![("x".into(), CoreType::I64)],
                     ret_types: vec![CoreType::I64],
-                    body: CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64)),
+                    body: CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64)).into(),
                     loc: loc_a,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -6905,7 +6590,7 @@ mod tests {
                             loc: loc_b.clone(),
                         }),
                         loc: loc_b.clone(),
-                    },
+                    }.into(),
                     loc: loc_b,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -7115,7 +6800,7 @@ mod tests {
                         loc: loc.clone(),
                     }),
                     loc: loc.clone(),
-                },
+                }.into(),
                 loc,
                 attrs: CoreFnAttrs::default(),
             }],
@@ -7140,7 +6825,7 @@ mod tests {
         assert_eq!(after_entry.matches("= alloca ").count(), 0);
         assert!(ir.contains("@llvm.lifetime.start.p0"));
         assert!(ir.contains("@llvm.lifetime.end.p0"));
-        assert!(out.total_ir_lines > 20);
+        assert!(ir_lines(&out) > 20);
 
         verify_ir_with_clang(ir, &[]);
     }
@@ -7487,7 +7172,7 @@ mod tests {
                         },
                     ],
                     loc: loc.clone(),
-                },
+                }.into(),
                 loc,
                 attrs: CoreFnAttrs::default(),
             }],
@@ -7532,7 +7217,7 @@ mod tests {
                     lhs: Box::new(CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64))),
                     rhs: Box::new(CoreExpr::Atom(CoreAtom::Int(i as i128, CoreType::I64))),
                     loc: loc.clone(),
-                },
+                }.into(),
                 loc,
                 attrs: CoreFnAttrs::default(),
             });
@@ -7553,7 +7238,7 @@ mod tests {
         let m2 = emit_core_prog_llvm(&prog, &x86_target(), &mono_opts).unwrap();
         assert_eq!(m1.cgus.len(), 1);
         assert_eq!(m1.cgus[0].ir, m2.cgus[0].ir);
-        assert_eq!(m1.total_ir_lines, m2.total_ir_lines);
+        assert_eq!(ir_lines(&m1), ir_lines(&m2));
 
         // 2. Bucket splitting with max_fns_per_cgu = 10 -> 4 deterministic buckets.
         let split_opts = LlvmEmitOptions {
@@ -7589,7 +7274,7 @@ mod tests {
                 bytes: vec![0; 8],
                 align: 8,
                 loc: loc_b.clone(),
-            },
+            }.into(),
             loc: loc_b.clone(),
             attrs: CoreFnAttrs::default(),
         });
@@ -7617,7 +7302,7 @@ mod tests {
                 bytes: vec![0; 8],
                 align: 8,
                 loc: loc_c.clone(),
-            },
+            }.into(),
             loc: loc_c,
             attrs: CoreFnAttrs::default(),
         });
@@ -7715,7 +7400,7 @@ mod tests {
                         }),
                         tys: vec![CoreType::I1, CoreType::I64],
                         loc: loc.clone(),
-                    },
+                    }.into(),
                     loc: loc.clone(),
                     attrs: hw_attrs,
                 },
@@ -7776,7 +7461,7 @@ mod tests {
                             loc: loc.clone(),
                         }),
                         loc: loc.clone(),
-                    },
+                    }.into(),
                     loc,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -7827,7 +7512,7 @@ mod tests {
                         lhs: Box::new(CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64))),
                         rhs: Box::new(CoreExpr::Atom(CoreAtom::Int(7, CoreType::I64))),
                         loc: loc_b.clone(),
-                    },
+                    }.into(),
                     loc: loc_b,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -7842,7 +7527,7 @@ mod tests {
                         ret_types: vec![CoreType::I64],
                         musttail: false,
                         loc: loc_c.clone(),
-                    },
+                    }.into(),
                     loc: loc_c,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -7857,7 +7542,7 @@ mod tests {
                         ret_types: vec![CoreType::I64],
                         musttail: false,
                         loc: loc_a.clone(),
-                    },
+                    }.into(),
                     loc: loc_a.clone(),
                     attrs: CoreFnAttrs::default(),
                 },
@@ -7872,7 +7557,7 @@ mod tests {
                         ret_types: vec![CoreType::I64],
                         musttail: false,
                         loc: loc_a.clone(),
-                    },
+                    }.into(),
                     loc: loc_a.clone(),
                     attrs: CoreFnAttrs::default(),
                 },
@@ -7881,7 +7566,7 @@ mod tests {
                     export: true,
                     params: vec![("x".into(), CoreType::I64)],
                     ret_types: vec![CoreType::I64],
-                    body: CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64)),
+                    body: CoreExpr::Atom(CoreAtom::Var("x".into(), CoreType::I64)).into(),
                     loc: loc_a,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -7933,7 +7618,7 @@ mod tests {
                     args: vec![CoreExpr::Atom(CoreAtom::Int(1, CoreType::I1))],
                     ret_type: CoreType::I8,
                     loc: loc.clone(),
-                },
+                }.into(),
                 loc,
                 attrs: fn_attrs,
             }],
@@ -8010,7 +7695,7 @@ mod tests {
                     }),
                     res_tys: vec![CoreType::I8],
                     loc: loc.clone(),
-                },
+                }.into(),
                 loc: loc.clone(),
                 attrs: CoreFnAttrs::default(),
             }],
@@ -8110,7 +7795,7 @@ mod tests {
                 }),
                 res_tys: vec![],
                 loc: loc.clone(),
-            },
+            }.into(),
             loc: loc.clone(),
             attrs: CoreFnAttrs::default(),
         };
@@ -8162,7 +7847,7 @@ mod tests {
                 }),
                 res_tys: vec![],
                 loc: loc.clone(),
-            },
+            }.into(),
             loc: loc.clone(),
             attrs: CoreFnAttrs::default(),
         };
@@ -8273,7 +7958,7 @@ mod tests {
                         body: Box::new(sw),
                         res_tys: vec![CoreType::I64],
                         loc: loc_a.clone(),
-                    },
+                    }.into(),
                     loc: loc_a,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -8288,7 +7973,7 @@ mod tests {
                         ret_types: vec![CoreType::I64],
                         musttail: false,
                         loc: loc_b.clone(),
-                    },
+                    }.into(),
                     loc: loc_b,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -8337,7 +8022,7 @@ mod tests {
                 sanitize: sanitize.map(str::to_string),
                 ..Default::default()
             };
-            ProgramNameTables::build(&prog, &opts).cc_prefix_for_cc(CallConv::PreserveNone, tgt)
+            ProgramNameTables::build(&prog, &[], &opts).cc_prefix_for_cc(CallConv::PreserveNone, tgt)
         };
         assert_eq!(cc(&arm64_target(None), None), "preserve_nonecc ");
         assert_eq!(cc(&arm64_target(None), Some("address")), "fastcc ");
@@ -8458,7 +8143,7 @@ mod tests {
                         }),
                         res_tys: vec![CoreType::I64],
                         loc: loc_sut.clone(),
-                    },
+                    }.into(),
                     loc: loc_sut.clone(),
                     attrs: pure_attrs,
                 },
@@ -8468,7 +8153,7 @@ mod tests {
                     export: true,
                     params: vec![],
                     ret_types: vec![CoreType::I32],
-                    body: CoreExpr::Atom(CoreAtom::Int(1, CoreType::I32)),
+                    body: CoreExpr::Atom(CoreAtom::Int(1, CoreType::I32)).into(),
                     loc: loc_sut,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -8477,7 +8162,7 @@ mod tests {
                     export: false,
                     params: vec![("v".into(), CoreType::I64)],
                     ret_types: vec![CoreType::I64],
-                    body: CoreExpr::Atom(CoreAtom::Var("v".into(), CoreType::I64)),
+                    body: CoreExpr::Atom(CoreAtom::Var("v".into(), CoreType::I64)).into(),
                     loc: loc_prop,
                     attrs: CoreFnAttrs::default(),
                 },
@@ -8486,7 +8171,7 @@ mod tests {
                     export: false,
                     params: vec![("v".into(), CoreType::I64)],
                     ret_types: vec![CoreType::I64],
-                    body: CoreExpr::Atom(CoreAtom::Var("v".into(), CoreType::I64)),
+                    body: CoreExpr::Atom(CoreAtom::Var("v".into(), CoreType::I64)).into(),
                     loc: loc_dst,
                     attrs: CoreFnAttrs::default(),
                 },

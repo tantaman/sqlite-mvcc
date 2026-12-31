@@ -9,6 +9,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use crate::kernel::ast::*;
+use crate::kernel::effects::declared_suspension;
 
 /// How the module being checked reaches a stored module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd)]
@@ -59,10 +60,10 @@ pub struct DeclStore {
     /// Package that owns each opaque struct or union.
     pub opaque_structs: HashMap<KRef, Stored<String>>,
     pub opaque_unions: HashMap<KRef, Stored<String>>,
-    /// Functions / C exports inferred to transitively suspend (`"Suspend"` or `"SuspendWait"`).
-    pub may_suspend_fns: HashMap<KRef, Stored<String>>,
-    /// Functions inferred to transitively perform actor `Suspend` / `actor-ask!`.
-    pub may_actor_suspend_fns: HashMap<KRef, Stored<()>>,
+    /// Functions that may suspend, by `"Suspend"` or `"SuspendWait"`.
+    pub suspending_fns: HashMap<KRef, Stored<String>>,
+    /// Those of them that may do so by `Suspend` or `actor-ask!`.
+    pub actor_suspending_fns: HashSet<KRef>,
     /// Functions / C exports inferred to transitively call an impure external `import-c`
     /// (or discharge a `#:taint` effect in `export-c`).
     pub may_impure_c_fns: HashMap<KRef, Stored<String>>,
@@ -109,6 +110,18 @@ pub fn export_c_signature(d: &DExportC) -> DExportC {
         body: Expr::new(ExprKind::Unit, Some(d.ret_ty.clone()), d.loc.clone()),
         loc: d.loc.clone(),
         attrs: d.attrs.clone(),
+    }
+}
+
+pub fn test_signature(d: &DTest) -> DTest {
+    DTest {
+        name: d.name.clone(),
+        prop_param: d.prop_param.clone(),
+        deterministic: d.deterministic,
+        max_allocs: d.max_allocs,
+        max_bytes: d.max_bytes,
+        body: Expr::new(ExprKind::Unit, d.body.ty.clone(), d.loc.clone()),
+        loc: d.loc.clone(),
     }
 }
 
@@ -214,6 +227,23 @@ impl DeclStore {
             self.const_inits
                 .insert(KRef::qualified(&art.mod_path, &c.name), c.init.clone());
         }
+        for im in &art.imports_c {
+            if let Some(kind) = declared_suspension(&im.effects, false) {
+                let r = KRef::qualified(&art.mod_path, &im.name);
+                self.suspending_fns.insert(r, Stored { module, decl: kind.to_string() });
+                if declared_suspension(&im.effects, true).is_some() {
+                    self.actor_suspending_fns.insert(r);
+                }
+            }
+        }
+        for (name, kind) in &art.may_suspend_fns {
+            let decl = kind.clone();
+            self.suspending_fns
+                .insert(KRef::qualified(&art.mod_path, name), Stored { module, decl });
+        }
+        let actor_suspending = art.may_actor_suspend_fns.iter();
+        self.actor_suspending_fns
+            .extend(actor_suspending.map(|name| KRef::qualified(&art.mod_path, name)));
         if let Some(pkg) = &art.pkg_name {
             for d in art.structs.iter().filter(|d| art.opaque_types.contains(&d.name)) {
                 let decl = pkg.clone();
@@ -225,21 +255,6 @@ impl DeclStore {
                 self.opaque_unions
                     .insert(KRef::qualified(&art.mod_path, &d.name), Stored { module, decl });
             }
-        }
-        for (name, kind) in &art.may_suspend_fns {
-            self.may_suspend_fns.insert(
-                KRef::qualified(&art.mod_path, name),
-                Stored {
-                    module,
-                    decl: kind.clone(),
-                },
-            );
-        }
-        for name in &art.may_actor_suspend_fns {
-            self.may_actor_suspend_fns.insert(
-                KRef::qualified(&art.mod_path, name),
-                Stored { module, decl: () },
-            );
         }
         for (name, reason) in &art.may_impure_c_fns {
             self.may_impure_c_fns.insert(

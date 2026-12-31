@@ -5,8 +5,11 @@
 ;; Parses untrusted HTTP JSON bodies using `sqlite/ext-json-tree.rkt` (RFC 8259) into
 ;; typed, bounds-checked pipeline operations, tagged SQLite values, and admin requests.
 ;; Also formats tagged SQLite values and JSON-escaped strings safely for responses.
+;; What it writes is always valid JSON in UTF-8, whatever bytes a value has.
 
 (require bedrock/std/vec
+         bedrock/std/option
+         bedrock/std/str
          bedrock/std/bytes-sugar
          "../sqlite/common/bytes.rkt"
          "../sqlite/common/decimal.rkt"
@@ -75,6 +78,10 @@
 
 (define-const MAX_PIPELINE_OPS  : u64 256)
 (define-const MAX_PIPELINE_ARGS : u64 8192)
+
+;; Written as the strings "Infinity" and "-Infinity".
+(define-const F64_POS_INF_BITS : u64 #x7ff0000000000000)
+(define-const F64_NEG_INF_BITS : u64 #xfff0000000000000)
 
 (define-effect ParseErr #:abort)
 
@@ -226,7 +233,21 @@
     (if (or (= (field nd tag) (jt-int)) (= (field nd tag) (jt-real)))
         (let ([raw (bytes-sub-copy src (field nd first) (- (field nd last) (field nd first)))])
           (bytes-parse-f64 raw))
-        (perform ParseErr))))
+        ;; JSON has no numbers for these two.
+        (let ([s (json-node-string-bytes nodes src id)])
+          (cond
+            [(bytes-eq s (bytes-lit #"Infinity"))  (bits->f64 F64_POS_INF_BITS)]
+            [(bytes-eq s (bytes-lit #"-Infinity")) (bits->f64 F64_NEG_INF_BITS)]
+            [else (perform ParseErr)])))))
+
+;; The bytes in an object's `base64` member.
+(define-fn (json-obj-base64 [nodes : (Ref (Vec JsonNode))] [src : (Ref Bytes)]
+                            [obj-id : u64]) -> Bytes #:effects (ParseErr)
+  (let ([id (json-obj-get nodes src obj-id (bytes-lit #"base64"))])
+    (when (= id 0) (perform ParseErr))
+    (let ([b64 (json-node-string-bytes nodes src id)])
+      (handle (daemon-b64-decode b64)
+        [(BadBase64) (perform ParseErr)]))))
 
 (define-fn (valid-ref-bytes? [b : (Ref Bytes)]) -> bool
   (bytes-with-slice #:types (bool) b
@@ -262,17 +283,15 @@
              (let ([fv (json-node-f64 nodes src vid)])
                (DaemonArg VAL_FLOAT is-named 0 fv arg-name (bytes-empty))))]
           [(bytes-eq tstr (bytes-lit #"text"))
-           (let ([vid (json-obj-get nodes src val-id (bytes-lit #"value"))])
-             (when (= vid 0) (perform ParseErr))
-             (let ([tv (json-node-string-bytes nodes src vid)])
-               (DaemonArg VAL_TEXT is-named 0 0.0 arg-name tv)))]
+           ;; Text that is not valid UTF-8 has `base64` instead of `value`.
+           (let* ([vid (json-obj-get nodes src val-id (bytes-lit #"value"))]
+                  [tv (if (= vid 0)
+                          (json-obj-base64 nodes src val-id)
+                          (json-node-string-bytes nodes src vid))])
+             (DaemonArg VAL_TEXT is-named 0 0.0 arg-name tv))]
           [(bytes-eq tstr (bytes-lit #"blob"))
-           (let ([bid (json-obj-get nodes src val-id (bytes-lit #"base64"))])
-             (when (= bid 0) (perform ParseErr))
-             (let* ([b64 (json-node-string-bytes nodes src bid)]
-                    [raw (handle (daemon-b64-decode b64)
-                           [(BadBase64) (perform ParseErr)])])
-               (DaemonArg VAL_BLOB is-named 0 0.0 arg-name raw)))]
+           (let ([raw (json-obj-base64 nodes src val-id)])
+             (DaemonArg VAL_BLOB is-named 0 0.0 arg-name raw))]
           [(bytes-eq tstr (bytes-lit #"boolean"))
            (let ([vid (json-obj-get nodes src val-id (bytes-lit #"value"))])
              (when (= vid 0) (perform ParseErr))
@@ -722,10 +741,44 @@
 ;; 4. Safe JSON Output Formatters (Quoted String & Tagged Value)
 ;; ============================================================================
 
+(define-fn (bytes-utf8? [b : (Ref Bytes)]) -> bool
+  (let-view ([(s n) (bytes-slice b)]) (str-utf8-valid? s n)))
+
+;; Appends `src` with U+FFFD in place of each byte that is not part of valid UTF-8. ASCII never
+;; changes, so JSON stays the same JSON.
+(define-fn (bytes-append-utf8-lossy! [dst : (Mut Bytes)] [src : (Ref Bytes)]) -> Unit
+  (if (bytes-utf8? src)
+      (bytes-append! dst src)
+      (let-view ([(s n) (bytes-slice src)])
+        (loop ([i : u64 0])
+          (when (< i n)
+            (let ([next : u64 (match (str-decode-char s n i)
+                                [(Some step) (field step next)]
+                                [(None) 0])])
+              (if (and (> next i) (<= next n))
+                  (let ([k (- next i)])
+                    (let-view ([ch (sub-slice s i k)]) (bytes-append-slice! dst ch k))
+                    (recur next))
+                  (begin
+                    (bytes-append-lit! dst #"\357\277\275")
+                    (recur (+ i 1))))))))))
+
+;; A JSON string for names, messages and SQL. A value goes through
+;; daemon-json-format-tagged-val, which keeps bytes that are not UTF-8.
 (define-fn (daemon-json-quote-bytes [src : (Ref Bytes)]) -> Bytes
   (let ([dst (bytes-with-cap (+ (bytes-len src) 16))])
-    (json-quote! dst src)
+    (if (bytes-utf8? src)
+        (json-quote! dst src)
+        (let ([text (bytes-with-cap (+ (bytes-len src) 16))])
+          (bytes-append-utf8-lossy! text src)
+          (json-quote! dst text)))
     dst))
+
+(define-fn (append-base64-member! [dst : (Mut Bytes)] [data : (Ref Bytes)]) -> Unit
+  (bytes-append-lit! dst #"\"base64\":\"")
+  (let ([b64 (daemon-b64-encode data)])
+    (bytes-append! dst b64))
+  (bytes-append-lit! dst #"\"}"))
 
 (define-fn (daemon-json-format-tagged-val [kind : i32] [ival : i64] [fval : f64]
                                           [data : (Ref Bytes)]) -> Bytes
@@ -739,40 +792,48 @@
          (bytes-append! dst txt))
        (bytes-append-lit! dst #"\"}")]
       [(= kind VAL_FLOAT)
-       (if (or (f-nan? fval) (= (bitand (f64->bits fval) #x7ff0000000000000) #x7ff0000000000000))
-           (bytes-append-lit! dst #"{\"type\":\"null\"}")
-           (begin
-             (bytes-append-lit! dst #"{\"type\":\"float\",\"value\":")
-             (let ([txt (bytes-from-f64-text fval)])
-               (bytes-append! dst txt))
-             (bytes-append-lit! dst #"}")))]
+       (cond
+         [(f-nan? fval) (bytes-append-lit! dst #"{\"type\":\"null\"}")]
+         [(= (f64->bits fval) F64_POS_INF_BITS)
+          (bytes-append-lit! dst #"{\"type\":\"float\",\"value\":\"Infinity\"}")]
+         [(= (f64->bits fval) F64_NEG_INF_BITS)
+          (bytes-append-lit! dst #"{\"type\":\"float\",\"value\":\"-Infinity\"}")]
+         [else
+          (bytes-append-lit! dst #"{\"type\":\"float\",\"value\":")
+          (let ([txt (bytes-from-f64-exact-text fval)])
+            (bytes-append! dst txt))
+          (bytes-append-lit! dst #"}")])]
       [(= kind VAL_TEXT)
-       (bytes-append-lit! dst #"{\"type\":\"text\",\"value\":")
-       (json-quote! dst data)
-       (bytes-append-lit! dst #"}")]
+       (if (bytes-utf8? data)
+           (begin
+             (bytes-append-lit! dst #"{\"type\":\"text\",\"value\":")
+             (json-quote! dst data)
+             (bytes-append-lit! dst #"}"))
+           (begin
+             (bytes-append-lit! dst #"{\"type\":\"text\",")
+             (append-base64-member! dst data)))]
       [(= kind VAL_BLOB)
-       (bytes-append-lit! dst #"{\"type\":\"blob\",\"base64\":\"")
-       (let ([b64 (daemon-b64-encode data)])
-         (bytes-append! dst b64))
-       (bytes-append-lit! dst #"\"}")]
+       (bytes-append-lit! dst #"{\"type\":\"blob\",")
+       (append-base64-member! dst data)]
       [(= kind VAL_BOOL)
        (if (!= ival 0)
            (bytes-append-lit! dst #"{\"type\":\"boolean\",\"value\":true}")
            (bytes-append-lit! dst #"{\"type\":\"boolean\",\"value\":false}"))]
       [(= kind VAL_UUID)
        (bytes-append-lit! dst #"{\"type\":\"uuid\",\"value\":")
-       (json-quote! dst data)
+       (let ([txt (daemon-json-quote-bytes data)])
+         (bytes-append! dst txt))
        (bytes-append-lit! dst #"}")]
       [(= kind VAL_JSON)
        (bytes-append-lit! dst #"{\"type\":\"json\",\"value\":")
        (if (let-view ([(ds dn) (bytes-slice data)]) (json-valid? ds dn))
-           (bytes-append! dst data)
+           (bytes-append-utf8-lossy! dst data)
            (bytes-append-lit! dst #"null"))
        (bytes-append-lit! dst #"}")]
       [(= kind VAL_ARRAY)
        (bytes-append-lit! dst #"{\"type\":\"array\",\"value\":")
        (if (let-view ([(ds dn) (bytes-slice data)]) (json-valid? ds dn))
-           (bytes-append! dst data)
+           (bytes-append-utf8-lossy! dst data)
            (bytes-append-lit! dst #"[]"))
        (bytes-append-lit! dst #"}")]
       [else

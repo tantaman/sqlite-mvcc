@@ -1,8 +1,11 @@
 pub mod artifact_emit;
 pub mod ast;
+pub mod backend;
 pub mod check_cache;
 pub mod codec;
 pub mod core_interp;
+pub mod core_attrs;
+pub mod core_facts;
 pub mod core_ir;
 pub mod decls;
 pub mod effects;
@@ -16,6 +19,7 @@ pub mod ownership;
 pub mod parse;
 pub mod persist;
 pub mod runtime;
+pub mod saved_module;
 pub mod smt;
 pub mod specialize;
 pub mod test_cache;
@@ -609,10 +613,24 @@ pub fn check_program_full(
 mod tests {
     use super::ast::{Ip, Ix, IxBinOp, IxCmpOp, NoOvfOp, Obligation, ObligationOutcome, ProofTier};
     use super::smt::discharge_obligations;
+    use super::specialize::SpecSettings;
     use super::{check_program, CheckOptions};
     use crate::sexpr::Loc;
     use std::path::Path;
     use std::time::Instant;
+
+    fn spec_settings() -> SpecSettings<'static> {
+        SpecSettings {
+            pointer_size: 8,
+            checked: false,
+            unknown_trap: false,
+            proof_cache_dir: None,
+            rlimit: 5_000_000,
+            max_specializations: None,
+            unlimited: false,
+            checking: true,
+        }
+    }
 
     #[test]
     fn test_in_process_libz3_prove_and_refute() {
@@ -930,7 +948,7 @@ mod tests {
         let (mod_path, arts) = check_src(src).expect("positive struct invariant module must check");
         // Verify specialization + lowering emits CoreExpr::Assume + LLVM @llvm.assume + core_interp runs cleanly!
         let (spec, _st, _ver, _obls) =
-            specialize_program(&mod_path, &arts, 8, false, false, None, 5_000_000)
+            specialize_program(&mod_path, &arts, &spec_settings())
                 .expect("specialize");
         let clang = find_clang().expect("clang");
         let tgt = resolve_target(&clang, None, None).expect("host target");
@@ -1380,7 +1398,7 @@ mod tests {
             let (mod_path, arts) =
                 check_src(src).expect("nested Ix::Field + view ensures + effect requires must prove");
             let (spec, _st, _ver, _obls) =
-                specialize_program(&mod_path, &arts, 8, false, false, None, 5_000_000)
+                specialize_program(&mod_path, &arts, &spec_settings())
                     .expect("specialize");
             let clang = find_clang().expect("clang");
             let tgt = resolve_target(&clang, None, None).expect("host target");

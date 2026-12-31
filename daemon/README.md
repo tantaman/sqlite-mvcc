@@ -35,6 +35,7 @@ When started with `--raft-id`, `--raft-dir`, and `--raft-peers`:
   - Unclassified `/execute` and `/pipeline` requests hitting a follower execute speculatively under the read-only authorizer; pure `SELECT`s finish locally in 0 hops, while writes transparently forward to `leader_url` (preserving auth & incrementing `sqlite_mvccd_raft_forwarded_total`).
   - Pass `--raft-no-forward` (server default) or `X-MVCC-Routing: reject` (per request) to immediately reject follower writes with `503 NOT_LEADER` + `leader_url` + `Retry-After: 1`.
   - Multi-turn interactive sessions emit v2 64-char batons carrying `node_id` alongside `"base_url": "<leader_url>"`, so follow-up turns work both directly on the leader and through round-robin followers.
+  - A `503` says with `X-MVCC-Retry-Safe` whether the request can be sent again: `1` means that nothing ran, `0` that a write may still have been saved, for example because the node lost the lead while it was saving.
 - **Read consistency (`"consistency"` JSON field or `X-MVCC-Consistency` header):**
   - `eventual` (default on followers): served locally in 0 hops from the follower's hot Raft `TierState`.
   - `session` + `"min_raft_index"` (or `X-MVCC-Min-Raft-Index` / `X-MVCC-Bookmark`): waits locally until `last_applied >= min_raft_index` (falling back to leader forward on timeout) for 0-hop read-your-writes.

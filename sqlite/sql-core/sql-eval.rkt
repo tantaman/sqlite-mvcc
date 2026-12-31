@@ -56,7 +56,7 @@
           [(= op TOK_NOT) (bv-cell-int (if (sql-truthy? v) 0 1))]
           [(= op TOK_BITNOT) (bv-cell-int (bitnot (sql-cell-integer v)))]
           [(= op TOK_MINUS)
-           (if (real-arithmetic? v) (bv-cell-real (fneg (sql-cell-real v)))
+           (if (real-arithmetic? v) (bv-cell-real (f- 0.0 (sql-cell-real v)))
                (bv-negate-int (sql-cell-integer v)))]
           [else (bv-cell-null)])))
 

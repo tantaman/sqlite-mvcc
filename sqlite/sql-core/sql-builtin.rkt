@@ -165,7 +165,10 @@
         (set! first #f)))
     (give! out (take-bytes SQLITE_TEXT buf))))
 
+;; Unlike a parameter in expanded SQL, a REAL here keeps the digits it needs.
 (define-fn (quote-cell [v : (Ref SqlResultCell)]) -> SqlResultCell
+  (when (= (field v tag) SQLITE_FLOAT)
+    (return (take-bytes SQLITE_TEXT (bytes-from-f64-quoted-text (field v f)))))
   (let ([buf (bytes-empty)])
     (let-view ([(s n) (sql-cell-bytes v)])
       (sql-append-value! buf #t (field v tag) (field v i) (field v f) s n))

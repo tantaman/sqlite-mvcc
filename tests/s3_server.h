@@ -94,6 +94,7 @@ typedef struct HttpS3Server {
     int             port;
     int             stop_pipe[2];
     atomic_int      stop;
+    atomic_int      open_conns;     /* accepted and not closed yet */
     pthread_t       accept_thread;
     int             started;
     unsigned        latency_us;     /* added to every request; set before the first one */
@@ -607,6 +608,7 @@ cleanup:
     free(buf.data);
     shutdown(fd, SHUT_RDWR);
     close(fd);
+    atomic_fetch_sub(&srv->open_conns, 1);
     return NULL;
 }
 
@@ -648,7 +650,9 @@ static void *srv_accept_thread(void *arg) {
             }
             node->fd = cfd;
             node->srv = srv;
+            atomic_fetch_add(&srv->open_conns, 1);
             if (pthread_create(&node->thread, NULL, srv_client_thread, node) != 0) {
+                atomic_fetch_sub(&srv->open_conns, 1);
                 close(cfd);
                 free(node);
                 continue;

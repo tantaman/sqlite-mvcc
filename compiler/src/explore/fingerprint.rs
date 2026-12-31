@@ -6,9 +6,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::explore::index::{in_parallel, DefId, Index, Kind, SourceFile};
+use crate::explore::index::{DefId, Index, Kind, SourceFile};
 use crate::json::Json;
 use crate::explore::tokens::{List, Node};
+use crate::parallel::in_parallel;
 use crate::sha256::sha256_hex;
 
 /// Below this many tokens, identical functions are mostly one-line accessors.

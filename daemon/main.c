@@ -15,6 +15,7 @@
 #endif
 
 #include "core.h"
+#include "exec_lane.h"
 #include "http_server.h"
 
 #include <errno.h>
@@ -27,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -93,7 +95,7 @@ static void print_usage(FILE *fp, const char *prog) {
         "  --stmt-timeout-ms <N>           Interrupt runaway statements after N ms (default: 30000)\n"
         "  --time-slice-us <N>             Let other databases' statements run after N us (default: 1000, 0 = never)\n"
         "  --max-snapshot-lag <N>          Abort txns older than N commits (default: 0 = unlimited)\n"
-        "  --max-conns <N>                 Max concurrent client connections (default: 1024)\n"
+        "  --max-conns <N>                 Max concurrent client connections (default: 1024; raises soft RLIMIT_NOFILE)\n"
         "  --max-sessions <N>              Max concurrent interactive sessions (default: 1024)\n"
         "  --max-open-engines <N>          Max cached open DB/branch handles (default: 64)\n"
         "  --engine-idle-ms <N>            Close idle DB/branch handles after N ms (default: 300000)\n"
@@ -125,6 +127,8 @@ static void print_usage(FILE *fp, const char *prog) {
         "  --raft-pin-checkpoints <N>      Pin native raft-ckpt-* S3 snapshots and retain newest N (0=off)\n"
         "  --raft-pin-grace-ms <ms>        Grace window in ms when sweeping expired checkpoint pins\n\n"
         "Misc:\n"
+        "  --auto-ivm                      Auto-enable background commit_notify IVM on open RW branches\n"
+        "  --ivm-sub-idle-ttl-ms <N>       Default idle TTL in ms for live IVM subs (default: 90000, 0 = never; env MVCC_IVM_SUB_IDLE_TTL_MS)\n"
         "  -q, --quiet                     Suppress startup banner\n"
         "  -h, --help                      Show this help\n",
         prog);
@@ -250,11 +254,40 @@ static bool parse_raft_peers_arg(const char *spec, DaemonConfig *cfg) {
     return cfg->raft_peer_count > 0;
 }
 
+static void raise_nofile_limit_for_conns(uint32_t max_conns, bool quiet) {
+    if (max_conns == 0) return;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+
+    uint64_t want = (uint64_t)max_conns + 1024ULL;
+    if (rl.rlim_cur != RLIM_INFINITY && (uint64_t)rl.rlim_cur < want) {
+        rlim_t target = (rlim_t)want;
+        if (rl.rlim_max != RLIM_INFINITY && target > rl.rlim_max) {
+            target = rl.rlim_max;
+        }
+        struct rlimit next = rl;
+        next.rlim_cur = target;
+        if (setrlimit(RLIMIT_NOFILE, &next) != 0 && target > 10240) {
+            /* macOS kernels may clamp per-process open-file caps below huge requests; try 10240. */
+            next.rlim_cur = 10240;
+            (void)setrlimit(RLIMIT_NOFILE, &next);
+        }
+        (void)getrlimit(RLIMIT_NOFILE, &rl);
+    }
+    if (!quiet && rl.rlim_cur != RLIM_INFINITY &&
+        (uint64_t)rl.rlim_cur < (uint64_t)max_conns + 64ULL) {
+        fprintf(stderr,
+                "Warning: RLIMIT_NOFILE soft limit (%" PRIu64 ") is below --max-conns (%u); "
+                "raise `ulimit -n` for high-concurrency long-poll workloads\n",
+                (uint64_t)rl.rlim_cur, (unsigned)max_conns);
+    }
+}
+
 int main(int argc, char **argv) {
     DaemonConfig cfg;
     daemon_config_init_defaults(&cfg);
 
-    /* Read optional secrets from environment first (CLI flags override) */
+    /* Read optional secrets/settings from environment first (CLI flags override) */
     const char *env_tok = getenv("MVCC_AUTH_TOKEN");
     if (env_tok && *env_tok) snprintf(cfg.auth_token, sizeof(cfg.auth_token), "%s", env_tok);
     const char *env_ro = getenv("MVCC_RO_TOKEN");
@@ -263,6 +296,13 @@ int main(int argc, char **argv) {
     if (env_adm && *env_adm) snprintf(cfg.admin_token, sizeof(cfg.admin_token), "%s", env_adm);
     const char *env_sec = getenv("MVCC_BATON_SECRET");
     if (env_sec && *env_sec) derive_baton_secret(env_sec, cfg.baton_secret, &cfg.baton_secret_len);
+    const char *env_ivm_ttl = getenv("MVCC_IVM_SUB_IDLE_TTL_MS");
+    if (env_ivm_ttl && *env_ivm_ttl) {
+        uint64_t ttl_v = 0;
+        if (parse_u64_arg(env_ivm_ttl, &ttl_v) && ttl_v <= (uint64_t)INT64_MAX) {
+            daemon_exec_lane_set_ivm_sub_idle_ttl_ms_c((int64_t)ttl_v);
+        }
+    }
 
     int storage_specified = 0;
 
@@ -406,6 +446,15 @@ int main(int argc, char **argv) {
             uint64_t v = 0;
             if (!parse_u64_arg(argv[++i], &v)) { fprintf(stderr, "Error: invalid --raft-election-max-ms\n"); return 2; }
             cfg.raft_election_max_ms = (uint32_t)v;
+        } else if (strcmp(arg, "--auto-ivm") == 0) {
+            daemon_exec_lane_set_auto_ivm_default_c(1);
+        } else if (strcmp(arg, "--ivm-sub-idle-ttl-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0;
+            if (!parse_u64_arg(argv[++i], &v) || v > (uint64_t)INT64_MAX) {
+                fprintf(stderr, "Error: invalid --ivm-sub-idle-ttl-ms\n");
+                return 2;
+            }
+            daemon_exec_lane_set_ivm_sub_idle_ttl_ms_c((int64_t)v);
         } else if (strcmp(arg, "--raft-no-forward") == 0) {
             cfg.raft_no_forward = true;
         } else if (strcmp(arg, "--raft-tls-cert") == 0 && i + 1 < argc) {
@@ -501,6 +550,8 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+
+    raise_nofile_limit_for_conns(cfg.max_conns, cfg.quiet);
 
     if (pipe(g_sig_pipe) != 0) {
         perror("pipe");

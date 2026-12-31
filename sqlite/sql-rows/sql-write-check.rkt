@@ -188,14 +188,15 @@
 
 ;; Unchanged fields may borrow the input through record and index encoding.
 ;; A NULL overriding a NOT NULL column during REPLACE needs its default.
-(define-fn (sql-write-unchanged? [tag : i32] [aff : u8] [required : bool] [mode : i32]) -> bool
+;; A REAL column has no -0.0.
+(define-fn (sql-write-unchanged? [tag : i32] [f : f64] [aff : u8] [required : bool] [mode : i32]) -> bool
   (if (= tag (BV_TAG_NULL))
       (or (not required) (!= mode CONFLICT_REPLACE))
       (or (= tag (BV_TAG_BLOB))
           (= aff AFF_BLOB)
           (and (= tag (BV_TAG_TEXT)) (= aff AFF_TEXT))
           (and (= tag (BV_TAG_INT)) (or (= aff AFF_INTEGER) (= aff AFF_NUMERIC)))
-          (and (= tag (BV_TAG_FLOAT)) (= aff AFF_REAL)))))
+          (and (= tag (BV_TAG_FLOAT)) (= aff AFF_REAL) (!= (f64->bits f) #x8000000000000000)))))
 
 ;; Suppress a redundant update only when the stored bytes would agree.
 ;; SQL equality would conflate signed zeroes or collated text.

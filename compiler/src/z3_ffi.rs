@@ -323,7 +323,11 @@ pub fn z3_version_string() -> Result<String, String> {
         Z3Backend::Lib(api) => {
             let (mut maj, mut min, mut bld, mut rev) = (0u32, 0u32, 0u32, 0u32);
             unsafe { (api.Z3_get_version)(&mut maj, &mut min, &mut bld, &mut rev) };
-            Ok(format!("Z3 version {}.{}.{}", maj, min, bld))
+            Ok(if rev != 0 {
+                format!("Z3 version {}.{}.{}.{}", maj, min, bld, rev)
+            } else {
+                format!("Z3 version {}.{}.{}", maj, min, bld)
+            })
         }
         Z3Backend::Cli { version, .. } => Ok(version.clone()),
         Z3Backend::Builtin => Ok("bedrockc built-in QF_BV solver".to_string()),
@@ -508,7 +512,9 @@ impl LibZ3Session {
                                 .filter(|l| !l.is_empty())
                                 .map(|l| {
                                     if let Some((lhs, rhs)) = l.split_once("->") {
-                                        let name = lhs.trim().trim_matches('|');
+                                        let name = crate::kernel::ast::display_ix_key(
+                                            lhs.trim().trim_matches('|'),
+                                        );
                                         let val_s = rhs.trim();
                                         let parsed = if let Some(hex) = val_s.strip_prefix("#x") {
                                             u128::from_str_radix(hex.trim(), 16).ok()
@@ -583,13 +589,14 @@ impl LibZ3Session {
                 return Ok((self.api.Z3_mk_unsigned_int64)(self.ctx, u, sort));
             }
             Ix::Var(name, w, _) => {
-                let key = (name.clone(), *w);
+                let vkey = crate::kernel::ast::ix_var_key(name);
+                let key = (vkey.clone(), *w);
                 if let Some(&existing) = vars.get(&key) {
                     existing
                 } else {
                     let sort = self.bv_sort(*w, sorts);
                     let cname =
-                        CString::new(name.as_str()).unwrap_or_else(|_| CString::new("v").unwrap());
+                        CString::new(vkey.as_str()).unwrap_or_else(|_| CString::new("v").unwrap());
                     let sym = (self.api.Z3_mk_string_symbol)(self.ctx, cname.as_ptr());
                     let c = (self.api.Z3_mk_const)(self.ctx, sym, sort);
                     vars.insert(key, c);
@@ -597,7 +604,7 @@ impl LibZ3Session {
                 }
             }
             Ix::Field(f) => {
-                let fname = format!("__fld_{}_{}", f.root, f.fields.join("_"));
+                let fname = crate::kernel::ast::ix_field_key(f);
                 let key = (fname.clone(), f.width);
                 if let Some(&existing) = vars.get(&key) {
                     existing
@@ -899,17 +906,18 @@ fn smt2_ix(
             return Ok(format!("(_ bv{} {})", u, uw));
         }
         Ix::Var(name, w, _) => {
-            let key = (name.clone(), *w);
+            let vkey = crate::kernel::ast::ix_var_key(name);
+            let key = (vkey.clone(), *w);
             if let Some(sym) = decls.get(&key) {
                 sym.clone()
             } else {
-                let sym = alloc_smt_sym(name, *w, used_syms);
+                let sym = alloc_smt_sym(&vkey, *w, used_syms);
                 decls.insert(key, sym.clone());
                 sym
             }
         }
         Ix::Field(f) => {
-            let fname = format!("__fld_{}_{}", f.root, f.fields.join("_"));
+            let fname = crate::kernel::ast::ix_field_key(f);
             let key = (fname.clone(), f.width);
             if let Some(sym) = decls.get(&key) {
                 sym.clone()

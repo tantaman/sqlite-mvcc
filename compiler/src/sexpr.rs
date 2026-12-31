@@ -9,7 +9,7 @@
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Loc {
     pub file: Arc<str>,
     pub line: u32,

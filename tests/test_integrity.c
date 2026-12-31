@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "mvcc_sqlite.h"
@@ -163,9 +164,83 @@ static void inject_mismatches(const char *path) {
     mvcc_engine_free(eng);
 }
 
+static void pinned_freelist_v2_check(const char *dir) {
+    char path[256], shm[300];
+    snprintf(path, sizeof(path), "%s/fl_v2.db", dir);
+    snprintf(shm, sizeof(shm), "%s-shm", path);
+    unlink(path);
+    unlink(shm);
+
+    sqlite3 *wdb = NULL, *rdb = NULL;
+    CHECK(sqlite3_open(path, &wdb) == SQLITE_OK);
+    CHECK(sqlite3_open(path, &rdb) == SQLITE_OK);
+    run(wdb, "PRAGMA synchronous=NORMAL;");
+    run(wdb, "CREATE TABLE kv (id INTEGER PRIMARY KEY, val INTEGER, pad TEXT);");
+    /* 3600B pad exceeds COW_DELTA_CAP so every UPDATE forces a physical CoW flush + freelist update. */
+    char pad[3601];
+    memset(pad, 'X', 3600);
+    pad[3600] = '\0';
+    char sql[4096];
+    run(wdb, "BEGIN;");
+    for (int i = 1; i <= 10; i++) {
+        snprintf(sql, sizeof(sql), "INSERT INTO kv VALUES (%d, %d, '%s');", i, i, pad);
+        run(wdb, sql);
+    }
+    run(wdb, "COMMIT;");
+
+    /* Pin a long-lived reader snapshot, then push 600 physical commits (creating sealed V2 blocks). */
+    run(rdb, "BEGIN READONLY;");
+    expect(rdb, "SELECT SUM(val) FROM kv", "55");
+    for (int c = 1; c <= 600; c++) {
+        pad[0] = (char)('A' + (c % 26));
+        snprintf(sql, sizeof(sql), "UPDATE kv SET val = %d, pad = '%s' WHERE id = %d;",
+                 c + 100, pad, (c % 10) + 1);
+        run(wdb, sql);
+    }
+    struct stat st_pin;
+    CHECK(stat(path, &st_pin) == 0);
+    /* Linear O(C) growth (~9-10 MiB for 600 x 16 KiB commits), never quadratic/exponential! */
+    CHECK(st_pin.st_size < 24 * 1024 * 1024);
+
+    /* Evict cache and verify pinned reader snapshot is 100% intact on disk. */
+    run(rdb, "PRAGMA shrink_memory;");
+    expect(rdb, "SELECT SUM(val) FROM kv", "55");
+    run(rdb, "COMMIT;");
+
+    /* Unpin + checkpoint: next 600 physical commits must reverse V2 back -> front and recycle cleanly! */
+    run(wdb, "PRAGMA wal_checkpoint;");
+    for (int c = 1; c <= 600; c++) {
+        pad[0] = (char)('a' + (c % 26));
+        snprintf(sql, sizeof(sql), "UPDATE kv SET val = %d, pad = '%s' WHERE id = %d;",
+                 c + 1000, pad, (c % 10) + 1);
+        run(wdb, sql);
+    }
+    struct stat st_reuse;
+    CHECK(stat(path, &st_reuse) == 0);
+    CHECK(st_reuse.st_size <= st_pin.st_size + 256 * 1024);
+
+    CHECK(sqlite3_close(rdb) == SQLITE_OK);
+    CHECK(sqlite3_close(wdb) == SQLITE_OK);
+
+    /* Cold reopen + integrity_check + VACUUM shrink verification. */
+    CHECK(sqlite3_open(path, &wdb) == SQLITE_OK);
+    expect(wdb, "PRAGMA integrity_check", "ok");
+    expect(wdb, "SELECT COUNT(*) FROM kv", "10");
+    run(wdb, "VACUUM;");
+    struct stat st_vac;
+    CHECK(stat(path, &st_vac) == 0);
+    CHECK(st_vac.st_size < 128 * 1024);
+    expect(wdb, "PRAGMA integrity_check", "ok");
+    CHECK(sqlite3_close(wdb) == SQLITE_OK);
+
+    unlink(path);
+    unlink(shm);
+}
+
 int main(void) {
     char dir[] = "/tmp/mvcc_integrity_XXXXXX";
     CHECK(mkdtemp(dir));
+    pinned_freelist_v2_check(dir);
     char path[256], shm[300];
     snprintf(path, sizeof(path), "%s/db", dir);
     snprintf(shm, sizeof(shm), "%s-shm", path);

@@ -179,6 +179,7 @@ static void sql_body(const char *sql, const Param *p, int n, StrBuf *out) {
     for (int i = 0; i < n; i++) {
         if (i) sb_append(out, ",");
         if (p[i].type == SQLITE_INTEGER) sb_printf(out, "{\"type\":\"integer\",\"value\":\"%lld\"}", (long long)p[i].i);
+        else if (p[i].type == SQLITE_FLOAT && isinf(p[i].d)) sb_printf(out, "{\"type\":\"float\",\"value\":\"%sInfinity\"}", p[i].d < 0 ? "-" : "");
         else if (p[i].type == SQLITE_FLOAT) sb_printf(out, "{\"type\":\"float\",\"value\":%.17g}", p[i].d);
         else if (p[i].type == SQLITE_TEXT) { sb_append(out, "{\"type\":\"text\",\"value\":"); json_quote(out, p[i].s); sb_append(out, "}"); }
         else sb_append(out, "{\"type\":\"null\"}");
@@ -229,6 +230,18 @@ static bool skip(const char **p, const char *lit) {
     return true;
 }
 
+/* Adds what the base64 at *p says, and leaves *p after it. */
+static void sb_append_base64(StrBuf *out, const char **p) {
+    static const char DIGITS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    uint32_t bits = 0;
+    int n = 0;
+    for (const char *d; **p && (d = strchr(DIGITS, **p)); ++*p) {
+        bits = bits << 6 | (uint32_t)(d - DIGITS);
+        if ((n += 6) >= 8) sb_append_ch(out, (char)(bits >> (n -= 8)));
+    }
+    while (**p == '=') ++*p;
+}
+
 /* The same text from a response body. Knows only the layout the daemon writes. */
 static bool http_rows(const char *body, StrBuf *out) {
     const char *p = strstr(body, "\"rows\":[");
@@ -242,9 +255,17 @@ static bool http_rows(const char *body, StrBuf *out) {
                 p = end;
                 if (!skip(&p, "\"}")) return false;
             } else if (skip(&p, "{\"type\":\"float\",\"value\":")) {
+                bool quoted = skip(&p, "\"");    /* an infinity */
                 sb_printf(out, "f%a;", strtod(p, &end));
                 p = end;
-                if (!skip(&p, "}")) return false;
+                if (!skip(&p, quoted ? "\"}" : "}")) return false;
+            } else if (skip(&p, "{\"type\":\"text\",\"base64\":\"")) {    /* not UTF-8 */
+                StrBuf t;
+                sb_init(&t);
+                sb_append_base64(&t, &p);
+                sb_printf(out, "t%zu:%s;", t.len, t.data ? t.data : "");
+                sb_free(&t);
+                if (!skip(&p, "\"}")) return false;
             } else if (skip(&p, "{\"type\":\"text\",\"value\":\"")) {
                 StrBuf t;
                 sb_init(&t);
@@ -257,7 +278,7 @@ static bool http_rows(const char *body, StrBuf *out) {
                         if (strlen(p + 1) < 4 || sscanf(p + 1, "%4x", &u) != 1) { ok = false; break; }
                         sb_append_ch(&t, (char)u);
                         p += 4;
-                    } else sb_append_ch(&t, *p == 'n' ? '\n' : *p == 't' ? '\t' : *p == 'r' ? '\r' : *p);
+                    } else sb_append_ch(&t, *p == 'n' ? '\n' : *p == 't' ? '\t' : *p == 'r' ? '\r' : *p == 'b' ? '\b' : *p == 'f' ? '\f' : *p);
                 }
                 if (!ok) { sb_free(&t); return false; }
                 sb_printf(out, "t%zu:%s;", t.len, t.data ? t.data : "");

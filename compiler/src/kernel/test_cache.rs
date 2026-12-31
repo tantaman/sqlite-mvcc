@@ -1354,8 +1354,9 @@ pub fn analyze_test(
 
     // Include any trapped obligations belonging to the test itself or reachable functions
     // (only possible under `--unknown=trap`) without hashing `z3_ms` or `loc`.
+    let unit_name = test.unit_name();
     let mut trapped_scopes: BTreeSet<(&str, &str)> = BTreeSet::new();
-    trapped_scopes.insert((entry_mod_path, test.name.as_str()));
+    trapped_scopes.insert((entry_mod_path, unit_name.as_str()));
     for &decl_id in &walker.reachable {
         if matches!(decl_id.kind, DeclKind::Fn | DeclKind::ExportC | DeclKind::Actor) {
             if let Some(mp) = decl_id.kref.mod_path {
@@ -1618,7 +1619,7 @@ mod tests {
     fn test_location_stripped_hash_and_drop_fn_reachability() {
         let src1 = r#"#lang bedrock
 (define-struct Res #:layout c #:drop res-drop [x : u64])
-(define-fn (res-drop [r : Res]) -> Unit (void))
+(define-fn (res-drop [r : (Mut Res)]) -> Unit (void))
 (define-fn (helper-a [n : u64]) -> u64 (+ n 1))
 (define-fn (helper-b [n : u64]) -> u64 (+ n 2))
 (define-test t-a
@@ -1633,7 +1634,7 @@ mod tests {
 ;; another line
 
 (define-struct Res #:layout c #:drop res-drop [x : u64])
-(define-fn (res-drop [r : Res]) -> Unit (void))
+(define-fn (res-drop [r : (Mut Res)]) -> Unit (void))
 (define-fn (helper-a [n : u64]) -> u64 (+ n 1))
 (define-fn (helper-b [n : u64]) -> u64 (+ n 99))
 (define-test t-a

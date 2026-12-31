@@ -2526,6 +2526,7 @@ static BedrockActorMsgTls *bedrock_actor_msg_tls_init(void) {
     return tls;
 }
 
+#if !defined(BEDROCK_ACTOR_ASAN)
 static BedrockActorPoolMsgSlot *bedrock_actor_msg_pool_refill(BedrockActorMsgTls *tls) {
     if (!tls) tls = bedrock_actor_msg_tls_init();
     if (tls->spare) {
@@ -2573,6 +2574,7 @@ static BedrockActorPoolMsgSlot *bedrock_actor_msg_pool_refill(BedrockActorMsgTls
     tls->cur_len = BEDROCK_MSG_BATCH_SIZE - 1;
     return ret;
 }
+#endif
 
 static void bedrock_actor_msg_pool_flush_batch(BedrockActorPoolMsgSlot *bhead) {
     pthread_mutex_lock(&bedrock_actor_msg_pool.mu);

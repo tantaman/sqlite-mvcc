@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* Core Bedrock fuzz & protocol decoder C-ABI entrypoints (`sqlite/core_bridge.rkt`) */
 extern int32_t bedrock_fuzz_decode_binary(int32_t kind, const uint8_t *data, uint64_t len);
@@ -83,6 +84,11 @@ static uint32_t fuzz_crc32(const uint8_t *data, size_t len) {
     return ~crc;
 }
 
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)((v >> 8) & 0xFFu);
+    p[1] = (uint8_t)(v & 0xFFu);
+}
+
 static void put_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)((v >> 24) & 0xFFu);
     p[1] = (uint8_t)((v >> 16) & 0xFFu);
@@ -103,7 +109,8 @@ static void fuzz_sql_reset_db(void) {
         g_sql_db = NULL;
     }
     if (sqlite3_open(":memory:", &g_sql_db) != SQLITE_OK || !g_sql_db) return;
-    /* Seed rich schema so mutated SQL exercises indexes, STRICT, WITHOUT ROWID, GENERATED, FKs */
+    /* Seed rich schema exercising indexes, STRICT, WITHOUT ROWID, GENERATED, FKs,
+     * rich types (BOOLEAN/UUID/JSONB/ENUM/ARRAY), FTS, vector search, and snapshots. */
     (void)sqlite3_exec(g_sql_db,
         "CREATE TABLE t1(id INTEGER PRIMARY KEY, a INT, b TEXT, c REAL, d BLOB);"
         "CREATE INDEX idx_t1_a ON t1(a);"
@@ -115,8 +122,39 @@ static void fuzz_sql_reset_db(void) {
         "CREATE TABLE tw(k1 TEXT, k2 INT, v TEXT, PRIMARY KEY(k1, k2)) WITHOUT ROWID;"
         "INSERT INTO tw VALUES ('a', 1, 'v1'), ('b', 2, 'v2');"
         "CREATE TABLE tg(id INTEGER PRIMARY KEY, p INT, q INT, s INT GENERATED ALWAYS AS (p + q) STORED, v INT GENERATED ALWAYS AS (p * 2) VIRTUAL);"
-        "INSERT INTO tg(id, p, q) VALUES (1, 3, 4), (2, 10, -5);",
+        "INSERT INTO tg(id, p, q) VALUES (1, 3, 4), (2, 10, -5);"
+        "CREATE TYPE prio AS ENUM ('low', 'med', 'high');"
+        "CREATE TABLE tr(id INTEGER PRIMARY KEY, flag BOOLEAN, uid UUID, st prio, meta JSONB, tags TEXT[], nums INT[]);"
+        "CREATE INDEX idx_tr_st ON tr(st, flag);"
+        "INSERT INTO tr VALUES (1, TRUE, '550e8400-e29b-41d4-a716-446655440001', 'high', '{\"k\":1,\"ok\":true}', ARRAY['mvcc','sql'], ARRAY[1,2,3]),"
+        "                      (2, FALSE, NULL, 'low', NULL, ARRAY['fts'], ARRAY[10,NULL]);"
+        "CREATE TABLE tdocs(id INTEGER PRIMARY KEY, title TEXT, body TEXT, emb BLOB);"
+        "CREATE INDEX tdocs_fts ON tdocs USING fts(title, body) WITH (tokenizer = 'code');"
+        "CREATE INDEX tdocs_vec ON tdocs USING vec_flat(emb) WITH (dims = 4, metric = 'l2', quant = 'f32');"
+        "INSERT INTO tdocs VALUES (1, 'CamelCaseFoo', 'mvcc snapshot branch_merge', vec_f32('[1.0,0.0,0.0,0.0]')),"
+        "                         (2, 'snake_case_bar', 'sqlite vector search', vec_f32('[0.0,1.0,0.0,0.0]'));"
+        "CREATE SNAPSHOT s0;",
         NULL, NULL, NULL);
+}
+
+static int sql_has_unsafe_fs_path(const char *buf) {
+    /* Allow ATTACH ':memory:' while blocking filesystem paths in ATTACH / VACUUM INTO */
+    const char *p = buf;
+    while (*p) {
+        if ((p[0] == 'I' || p[0] == 'i') && (p[1] == 'N' || p[1] == 'n') &&
+            (p[2] == 'T' || p[2] == 't') && (p[3] == 'O' || p[3] == 'o')) {
+            if (strstr(buf, "VACUUM") || strstr(buf, "vacuum") || strstr(buf, "Vacuum")) {
+                return 1;
+            }
+        }
+        if ((p[0] == 'A' || p[0] == 'a') && (p[1] == 'T' || p[1] == 't') &&
+            (p[2] == 'T' || p[2] == 't') && (p[3] == 'A' || p[3] == 'a') &&
+            (p[4] == 'C' || p[4] == 'c') && (p[5] == 'H' || p[5] == 'h')) {
+            if (!strstr(p, "':memory:'")) return 1;
+        }
+        p++;
+    }
+    return 0;
 }
 
 static void fuzz_target_sql(const uint8_t *data, size_t size) {
@@ -132,8 +170,8 @@ static void fuzz_target_sql(const uint8_t *data, size_t size) {
     memcpy(buf, data, size);
     buf[size] = '\0';
 
-    /* Reject ATTACH/VACUUM INTO filesystem paths so the fuzzer never creates files on disk */
-    if (strstr(buf, "INTO") || strstr(buf, "into") || strstr(buf, "ATTACH") || strstr(buf, "attach")) {
+    /* Reject filesystem ATTACH/VACUUM INTO paths so the fuzzer never creates files on disk */
+    if (sql_has_unsafe_fs_path(buf)) {
         /* Still exercise syntax checker & lexer without executing filesystem I/O */
         (void)sqlite3_complete(buf);
         return;
@@ -180,23 +218,25 @@ static void fuzz_target_sql(const uint8_t *data, size_t size) {
 }
 
 /* =========================================================================
- * Target 1: Binary Format Decoders (LMCM, LMCP, B/KB-Tree, Catalog, Freelist,
- *           LMRG Branch Registry, SQLite 3 Binary Record)
+ * Target 1: Binary Format Decoders (LMCM, LMCP, B/KB-Tree, Catalog, Freelist
+ *           V1 & V2 Chunked Root/Block, LMRG Branch Registry, SQLite 3 Binary Record,
+ *           LMRB/LMRT Replication)
  * ========================================================================= */
 
 static void fuzz_target_decoders(const uint8_t *data, size_t size) {
     if (size < 2) return;
     uint8_t sel = data[0];
-    int32_t kind = (int32_t)(sel & 0x0Fu) % 14;
+    int32_t kind = (int32_t)(sel & 0x0Fu); /* 0..15 */
     int fix_crc = (sel & 0x80u) != 0;
     const uint8_t *payload = data + 1;
     size_t plen = size - 1;
     if (plen > 65536) plen = 65536;
 
-    /* Raw mutated decode (tests CRC rejection & truncation safety) */
-    (void)bedrock_fuzz_decode_binary(kind, payload, (uint64_t)plen);
+    /* Raw mutated decode (tests CRC/header rejection & truncation safety) */
+    int32_t raw_rc = bedrock_fuzz_decode_binary(kind, payload, (uint64_t)plen);
+    if (raw_rc == -2) abort(); /* roundtrip invariant failure */
 
-    /* CRC-fixed decode so coverage-guided mutations penetrate past CRC32 into inner parsers! */
+    /* CRC/header-fixed decode so coverage-guided mutations penetrate into inner parsers! */
     if (fix_crc) {
         if (kind == 0) {
             /* LMCM CowMetaHdr: exact 4096-byte page, magic "LMCM" at 0..3, CRC32 at 4092..4095 */
@@ -209,7 +249,7 @@ static void fuzz_target_decoders(const uint8_t *data, size_t size) {
             put_be32(page + 4092, fuzz_crc32(page, 4092));
             (void)bedrock_fuzz_decode_binary(0, page, 4096ULL);
         } else if (kind == 1 && plen >= 32) {
-            /* LMCP CoW page frame: exact 4096-byte page, magic "LMCP" at 0..3, CRC32 at 24..27 */
+            /* LMCP CoW page frame: exact 4096-byte page, magic "LMCP" at 0..3, CRC32 at 4092..4095 */
             uint8_t page[4096];
             memset(page, 0, sizeof(page));
             size_t cp = plen < sizeof(page) ? plen : sizeof(page);
@@ -251,6 +291,43 @@ static void fuzz_target_decoders(const uint8_t *data, size_t size) {
                 put_be32(buf + plen - 4, fuzz_crc32(buf, plen - 4));
                 (void)bedrock_fuzz_decode_binary(11, buf, (uint64_t)plen);
                 free(buf);
+            }
+        } else if (kind == 14 && plen >= 60) {
+            /* V2 Chunked CoW Freelist Root: 60 + count*16 bytes (0 <= count <= 250) */
+            size_t cnt = (plen - 60) / 16;
+            if (cnt > 250) cnt = 250;
+            size_t flen = 60 + cnt * 16;
+            uint8_t *buf = (uint8_t *)malloc(flen);
+            if (buf) {
+                memcpy(buf, payload, flen);
+                put_be32(buf + 0, 0xFFFFFFFFu);
+                put_be16(buf + 4, 1u);
+                put_be16(buf + 6, 1u); /* KIND_ROOT */
+                put_be16(buf + 56, (uint16_t)cnt);
+                put_be16(buf + 58, 0u); /* reserved */
+                int32_t rc = bedrock_fuzz_decode_binary(14, buf, (uint64_t)flen);
+                if (rc != 0) abort();
+                free(buf);
+            }
+        } else if (kind == 15 && plen >= 60) {
+            /* V2 Chunked CoW Freelist Block: 44 + count*16 bytes (1 <= count <= 251) */
+            size_t cnt = (plen - 44) / 16;
+            if (cnt < 1) cnt = 1;
+            if (cnt > 251) cnt = 251;
+            size_t flen = 44 + cnt * 16;
+            if (flen <= plen) {
+                uint8_t *buf = (uint8_t *)malloc(flen);
+                if (buf) {
+                    memcpy(buf, payload, flen);
+                    put_be32(buf + 0, 0xFFFFFFFFu);
+                    put_be16(buf + 4, 1u);
+                    put_be16(buf + 6, 2u); /* KIND_BLOCK */
+                    put_be16(buf + 40, (uint16_t)cnt);
+                    put_be16(buf + 42, 0u); /* reserved */
+                    int32_t rc = bedrock_fuzz_decode_binary(15, buf, (uint64_t)flen);
+                    if (rc != 0) abort();
+                    free(buf);
+                }
             }
         }
     }
@@ -719,14 +796,28 @@ static void mutate_buf(FRng *r, uint8_t *buf, size_t *len, size_t cap) {
     }
 }
 
+static void export_seed_file(const char *dir, int *idx, uint8_t target,
+                             const uint8_t *payload, size_t len) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/seed_%03d_t%u.bin", dir, (*idx)++, (unsigned)target);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return;
+    fputc((int)target, fp);
+    if (len > 0 && payload) fwrite(payload, 1, len, fp);
+    fclose(fp);
+}
+
 int main(int argc, char **argv) {
     uint64_t seed = 0xF022B007C0FFEEULL;
     int iters = 6000;
+    const char *export_dir = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
             iters = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
             seed = strtoull(argv[++i], NULL, 0);
+        } else if (strcmp(argv[i], "--export-corpus") == 0 && i + 1 < argc) {
+            export_dir = argv[++i];
         }
     }
 
@@ -741,6 +832,22 @@ int main(int argc, char **argv) {
         "UPDATE t1 SET a = a + 1 WHERE id = 1 RETURNING id, a",
         "INSERT INTO t1 VALUES (1, 99, 'x', 2.0, X'AA') ON CONFLICT(id) DO UPDATE SET a=excluded.a",
         "SELECT id, ROW_NUMBER() OVER (ORDER BY a DESC NULLS LAST) FROM t1",
+        /* Rich types: BOOLEAN, UUID, JSONB, ENUM, ARRAY */
+        "SELECT id, enum_ordinal(st), array_length(tags) FROM tr WHERE flag = TRUE AND meta @> '{\"ok\":true}' AND tags @> ARRAY['mvcc'] AND 2 = ANY(nums)",
+        "INSERT INTO tr VALUES (3, TRUE, uuidv7(), 'med', jsonb('{\"x\":[1,2]}'), ARRAY['a','b'], ARRAY[5,6])",
+        "SELECT id FROM tr WHERE uid > '550e8400-e29b-41d4-a716-446655440000' AND tags && ARRAY['fts','sql']",
+        /* Extended ALTER TABLE */
+        "ALTER TABLE t1 ADD COLUMN extra BOOLEAN DEFAULT FALSE; ALTER TABLE t1 DROP COLUMN extra",
+        "ALTER TABLE t1 ALTER COLUMN a TYPE TEXT USING CAST(a AS TEXT); ALTER TABLE t1 RENAME COLUMN b TO b2",
+        /* Hybrid Search: FTS (code tokenizer) + Vector (vec_flat / vec_ivf) */
+        "SELECT id, fts_score('tdocs_fts', 'camel case') FROM tdocs WHERE fts_match('tdocs_fts', 'camel OR branch') ORDER BY id",
+        "SELECT id, vec_distance('tdocs_vec', vec_f32('[1,0,0,0]')) FROM tdocs WHERE vec_match('tdocs_vec', vec_f32('[1,0,0,0]'), 2)",
+        "CREATE INDEX tdocs_ivf ON tdocs USING vec_ivf(emb) WITH (dims = 4, lists = 2, metric = 'cosine', quant = 'sq8')",
+        /* SQL-native branching, time travel & 3-way merge */
+        "CREATE BRANCH feat; USE BRANCH feat; UPDATE t1 SET a = 777 WHERE id = 1; USE BRANCH main; SELECT * FROM t1 AS OF BRANCH 'feat'; MERGE BRANCH feat INTO main",
+        "SELECT * FROM t1 AS OF SNAPSHOT 's0'; SELECT * FROM db_branches; SELECT * FROM branch_diff('main', 'main')",
+        /* In-memory ATTACH */
+        "ATTACH ':memory:' AS aux; CREATE TABLE aux.m(k INT PRIMARY KEY); INSERT INTO aux.m VALUES (1); SELECT * FROM aux.m; DETACH aux",
     };
     static const char *http_seeds[] = {
         "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nETag: \"abc\"\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
@@ -759,6 +866,32 @@ int main(int argc, char **argv) {
     lmrg_seed[1] = 'L'; lmrg_seed[2] = 'M'; lmrg_seed[3] = 'R'; lmrg_seed[4] = 'G';
     put_be32(lmrg_seed + 5, 1u);
     put_be32(lmrg_seed + 37, fuzz_crc32(lmrg_seed + 1, 36));
+
+    /* Build valid V2 chunked CoW freelist root seed (60 + 2*16 = 92 bytes + 1 selector) */
+    uint8_t flv2_root_seed[93];
+    memset(flv2_root_seed, 0, sizeof(flv2_root_seed));
+    flv2_root_seed[0] = 0x8Eu; /* kind=14 (V2 Root) + fix_crc */
+    put_be32(flv2_root_seed + 1, 0xFFFFFFFFu);
+    put_be16(flv2_root_seed + 5, 1u);
+    put_be16(flv2_root_seed + 7, 1u);
+    put_be16(flv2_root_seed + 57, 2u); /* 2 inline entries */
+    flv2_root_seed[68] = 7u;  /* pid 7 */
+    flv2_root_seed[76] = 2u;  /* retired_at 2 */
+    flv2_root_seed[84] = 8u;  /* pid 8 */
+    flv2_root_seed[92] = 3u;  /* retired_at 3 */
+
+    /* Build valid V2 chunked CoW freelist block seed (44 + 2*16 = 76 bytes + 1 selector) */
+    uint8_t flv2_blk_seed[77];
+    memset(flv2_blk_seed, 0, sizeof(flv2_blk_seed));
+    flv2_blk_seed[0] = 0x8Fu; /* kind=15 (V2 Block) + fix_crc */
+    put_be32(flv2_blk_seed + 1, 0xFFFFFFFFu);
+    put_be16(flv2_blk_seed + 5, 1u);
+    put_be16(flv2_blk_seed + 7, 2u);
+    put_be16(flv2_blk_seed + 41, 2u); /* 2 entries */
+    flv2_blk_seed[52] = 11u;
+    flv2_blk_seed[60] = 4u;
+    flv2_blk_seed[68] = 12u;
+    flv2_blk_seed[76] = 5u;
 
     /* Build a real, rich LMRB logical replication seed batch covering DDL + DML + old_pk */
     uint8_t *repl_seed = NULL;
@@ -808,6 +941,28 @@ int main(int argc, char **argv) {
         if (peng) db_engine_close(peng);
     }
 
+    /* Optional: export all curated structured seeds into a libFuzzer corpus directory */
+    if (export_dir) {
+        (void)mkdir(export_dir, 0755);
+        int sidx = 0;
+        for (size_t i = 0; i < sizeof(sql_seeds) / sizeof(sql_seeds[0]); i++) {
+            export_seed_file(export_dir, &sidx, 0, (const uint8_t *)sql_seeds[i], strlen(sql_seeds[i]));
+        }
+        for (size_t i = 0; i < sizeof(http_seeds) / sizeof(http_seeds[0]); i++) {
+            export_seed_file(export_dir, &sidx, 2, (const uint8_t *)http_seeds[i], strlen(http_seeds[i]));
+        }
+        export_seed_file(export_dir, &sidx, 1, lmrg_seed, sizeof(lmrg_seed));
+        export_seed_file(export_dir, &sidx, 1, flv2_root_seed, sizeof(flv2_root_seed));
+        export_seed_file(export_dir, &sidx, 1, flv2_blk_seed, sizeof(flv2_blk_seed));
+        export_seed_file(export_dir, &sidx, 3, lmrg_seed, sizeof(lmrg_seed));
+        if (repl_seed && repl_seed_len > 0) {
+            export_seed_file(export_dir, &sidx, 4, repl_seed, repl_seed_len);
+        }
+        printf("fuzz_libfuzzer: exported %d structured seeds to %s\n", sidx, export_dir);
+        free(repl_seed);
+        return 0;
+    }
+
     /* 1. Run all curated seeds directly */
     for (size_t i = 0; i < sizeof(sql_seeds) / sizeof(sql_seeds[0]); i++) {
         run_seed(0, (const uint8_t *)sql_seeds[i], strlen(sql_seeds[i]));
@@ -816,7 +971,9 @@ int main(int argc, char **argv) {
         run_seed(2, (const uint8_t *)http_seeds[i], strlen(http_seeds[i]));
     }
     run_seed(1, lmrg_seed, sizeof(lmrg_seed));
-    for (uint8_t k = 0; k < 14; k++) {
+    run_seed(1, flv2_root_seed, sizeof(flv2_root_seed));
+    run_seed(1, flv2_blk_seed, sizeof(flv2_blk_seed));
+    for (uint8_t k = 0; k < 16; k++) {
         uint8_t probe[65];
         memset(probe, 0, sizeof(probe));
         probe[0] = (uint8_t)(0x80u | k);
@@ -839,13 +996,19 @@ int main(int argc, char **argv) {
             len = strlen(s);
             memcpy(work + 1, s, len);
         } else if (tgt == 1) {
-            uint8_t k = (uint8_t)(frng_next(&rng) % 14);
+            uint8_t k = (uint8_t)(frng_next(&rng) % 16);
             uint8_t flag = (frng_next(&rng) & 1u) ? 0x80u : 0x00u;
             len = 2 + (size_t)(frng_next(&rng) % 256);
             work[1] = (uint8_t)(flag | k);
             if (k == 8 && (frng_next(&rng) & 1u)) {
                 memcpy(work + 1, lmrg_seed, sizeof(lmrg_seed));
                 len = sizeof(lmrg_seed);
+            } else if (k == 14 && (frng_next(&rng) & 1u)) {
+                memcpy(work + 1, flv2_root_seed, sizeof(flv2_root_seed));
+                len = sizeof(flv2_root_seed);
+            } else if (k == 15 && (frng_next(&rng) & 1u)) {
+                memcpy(work + 1, flv2_blk_seed, sizeof(flv2_blk_seed));
+                len = sizeof(flv2_blk_seed);
             } else if (k == 10 && repl_seed && repl_seed_len > 1 && (frng_next(&rng) & 1u)) {
                 size_t cp = repl_seed_len - 1;
                 if (cp > 256) cp = 256;

@@ -40,7 +40,7 @@
       (opaque DbRoot) TableOverlay IdxWriteEntry IdxReadRangeEntry IdxOverlay IdxSampleStats
       TruncEntry TruncMarks TxDdlOp TxReplDdl WriteEntry OptWriteEntry NoWriteEntry
       SomeWriteEntry ReadKeyEntry ReadRangeEntry TxState LocalBranchEntry LocalSnapshotEntry
-      LocalBranchStore (opaque DbEngine) CommitBatch db-root-commit-seq db-root-table-count
+      LocalBranchStore (opaque DbEngine) CommitBatch db-root-commit-seq db-root-lineage db-root-table-count
       db-root-table-slot-bound db-root-table-epoch db-root-get-table-name db-root-get-schema
       db-root-index-slot-bound db-root-find-index db-root-index-table-id db-root-get-index-sql
       db-engine-new db-engine-open-cow db-engine-open-cow-ex db-engine-open-object-handle
@@ -95,7 +95,7 @@
       db-engine-snapshot-clone db-engine-set-max-snapshot-lag! db-engine-get-max-snapshot-lag
       db-engine-total-commits db-engine-total-conflicts db-engine-total-group-commits
       db-engine-commit-seq db-engine-active-snapshots db-engine-inc-active-snapshots!
-      db-engine-dec-active-snapshots! db-engine-reset-stats! tx-begin tx-shm-pin-ok?
+      db-engine-dec-active-snapshots! db-engine-reset-stats! tx-begin tx-begin-pinned-ro tx-table-dirty? tx-index-dirty? tx-get-table-overlay! tx-get-idx-overlay! tx-shm-pin-ok?
       tx-is-stale? tx-write-count tx-record-schema-read! tx-read-key-count tx-read-range-count
       tx-idx-write-count tx-idx-read-range-count tx-index-read-id! tx-trunc-count
       tx-get-trunc-table-id tx-table-count tx-table-count-est tx-table-range-count-est
@@ -140,7 +140,7 @@
       db-engine-branch-create-ex! db-engine-branch-delete! db-engine-branch-reset!
       db-engine-branch-promote! db-engine-branch-switch! db-engine-branch-current
       db-engine-branch-update-base! db-engine-snapshot-create! db-engine-snapshot-delete!
-      db-engine-load-registry-copy db-engine-sweep-objects! db-engine-sweep-after-gc! db-engine-diff-refs
+      db-engine-load-registry-copy db-engine-sweep-objects! db-engine-sweep-after-gc! db-engine-diff-refs db-engine-diff-roots db-tx-diff-dirty!
       db-engine-diff-branch-from-base db-engine-diff-target-from-branch-base
       db-engine-open-ref-view ref-view-scan-table!))
   (entry "branch.rkt"
@@ -149,7 +149,7 @@
     db-engine-branch-create-ex! db-engine-branch-delete! db-engine-branch-reset!
     db-engine-branch-promote! db-engine-branch-switch! db-engine-branch-current
     db-engine-branch-update-base! db-engine-snapshot-create! db-engine-snapshot-delete!
-    db-engine-load-registry-copy db-engine-sweep-objects! db-engine-sweep-after-gc! db-engine-diff-refs
+    db-engine-load-registry-copy db-engine-sweep-objects! db-engine-sweep-after-gc! db-engine-diff-refs db-engine-diff-roots db-tx-diff-dirty!
     db-engine-diff-branch-from-base db-engine-diff-target-from-branch-base
     db-engine-open-ref-view ref-view-scan-table!)
   (entry "btree.rkt"
@@ -168,7 +168,8 @@
     cow-pager-write-chain-io! cow-pager-load-bnode-io cow-pager-publish-meta-io!
     cow-pager-truncate-and-sync-io! cow-pager-open cow-pager-open-object-handle-ex cow-pager-read-chain
     cow-pager-collect-chain-pids! cow-alloc-begin cow-alloc-sequential cow-pager-stage-chain!
-    cow-pager-stage-node! cow-pager-drain! cow-pager-write-chain-at! cow-pager-load-bnode
+    cow-pager-stage-node! cow-pager-drain! cow-pager-write-chain-at! cow-pager-write-page-at!
+    cow-pager-load-bnode
     cow-pager-publish-meta! cow-pager-cache-misses cow-pager-pages-written cow-pager-evict-all!
     cow-pager-set-cache-sets! cow-pager-txid cow-pager-catalog-pid cow-pager-catalog-txid)
   (entry "kbtree.rkt"
@@ -191,7 +192,7 @@
     (opaque DbRoot) TableOverlay IdxWriteEntry IdxReadRangeEntry IdxOverlay IdxSampleStats
     TruncEntry TruncMarks TxDdlOp TxReplDdl WriteEntry OptWriteEntry NoWriteEntry
     SomeWriteEntry ReadKeyEntry ReadRangeEntry TxState LocalBranchEntry LocalSnapshotEntry
-    LocalBranchStore (opaque DbEngine) CommitBatch db-root-commit-seq db-root-table-count
+    LocalBranchStore (opaque DbEngine) CommitBatch db-root-commit-seq db-root-lineage db-root-table-count
     db-root-table-slot-bound db-root-table-epoch db-root-get-table-name db-root-get-schema
     db-root-index-slot-bound db-root-find-index db-root-index-table-id db-root-get-index-sql
     db-engine-new db-engine-open-cow db-engine-open-cow-ex db-engine-open-object-handle
@@ -244,7 +245,7 @@
     db-engine-snapshot-clone db-engine-set-max-snapshot-lag! db-engine-get-max-snapshot-lag
     db-engine-total-commits db-engine-total-conflicts db-engine-total-group-commits
     db-engine-commit-seq db-engine-active-snapshots db-engine-inc-active-snapshots!
-    db-engine-dec-active-snapshots! db-engine-reset-stats! tx-begin tx-shm-pin-ok? tx-is-stale?
+    db-engine-dec-active-snapshots! db-engine-reset-stats! tx-begin tx-begin-pinned-ro tx-table-dirty? tx-index-dirty? tx-get-table-overlay! tx-get-idx-overlay! tx-shm-pin-ok? tx-is-stale?
     tx-write-count tx-record-schema-read! tx-read-key-count tx-read-range-count
     tx-idx-write-count tx-idx-read-range-count tx-index-read-id! tx-trunc-count
     tx-get-trunc-table-id tx-table-count tx-table-count-est tx-table-range-count-est

@@ -195,7 +195,7 @@
     rt-sqlite3-column-blob! rt-sqlite3-column-bytes! rt-sqlite3-column-value! rt-sqlite3-exec!
     rt-db-conn-commit! rt-db-conn-exec! rt-db-conn-is-object? rt-db-conn-is-async-commit?)
   (entry "rt-types.rkt"
-    RT_SQLITE_OK RT_SQLITE_OPEN_READWRITE RT_SQLITE_OPEN_CREATE RT_DB_OK RT_DB_MISUSE RtDbConn)
+    RT_SQLITE_OK RT_SQLITE_OPEN_READWRITE RT_SQLITE_OPEN_CREATE RT_DB_OK RT_DB_MISUSE RtDbConn RtRootPin)
   (entry "rt-udf.rkt"
     rt-sqlite3-create-function-v2! rt-sqlite3-create-function! rt-sqlite3-value-type
     rt-sqlite3-value-numeric-type rt-sqlite3-value-int rt-sqlite3-value-int64
@@ -218,6 +218,8 @@
     rt-db-engine-branch-create! rt-db-engine-branch-delete! rt-db-engine-branch-list
     rt-db-engine-branch-reset! rt-db-engine-branch-promote! rt-db-engine-snapshot-create!
     rt-db-engine-snapshot-delete! rt-db-engine-snapshot-list rt-db-engine-diff
+    rt-db-engine-pin-current-root! rt-db-root-pin-txid rt-db-root-pin-lineage
+    rt-db-root-pin-release! rt-db-engine-diff-pins rt-db-conn-open-pinned! rt-db-tx-diff-watched
     rt-db-engine-sweep-objects! rt-db-conn-open! rt-db-conn-close! rt-db-conn-begin!
     rt-db-conn-errmsg rt-db-conn-errcode rt-db-conn-last-insert-rowid rt-db-conn-changes
     rt-db-conn-sqlite3)

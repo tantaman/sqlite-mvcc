@@ -15,6 +15,8 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub enum CompileSource {
     InMemory { ext: &'static str, content: String },
+    /// Its object was in the cache already.
+    Cached,
     FilePath(PathBuf),
 }
 
@@ -58,10 +60,8 @@ pub fn write_file_atomic(path: &Path, content: &[u8]) {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "tmp".to_string());
         let stage = parent.join(format!(".{}.{}.{}.tmp", name, std::process::id(), seq));
-        if std::fs::write(&stage, content).is_ok() {
-            if std::fs::rename(&stage, path).is_err() {
-                let _ = std::fs::remove_file(&stage);
-            }
+        if std::fs::write(&stage, content).is_err() || std::fs::rename(&stage, path).is_err() {
+            let _ = std::fs::remove_file(&stage);
         }
     }
 }
@@ -74,21 +74,29 @@ pub fn cached_clang_version(clang: &Path) -> Result<String, String> {
         .map(|d| (d.as_secs(), d.subsec_nanos()))
         .unwrap_or((0, 0));
     let dev_dir = std::env::var("DEVELOPER_DIR").unwrap_or_default();
+    let xcode_link = std::fs::read_link("/var/db/xcode_select_link")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let user = std::env::var("USER").unwrap_or_default();
     let key = sha256_hex(
         format!(
-            "clang-ver-v2|{}|{}.{}|{}",
+            "clang-ver-v3|{}|{}.{}|{}|{}|{}",
             clang.display(),
             mtime.0,
             mtime.1,
-            dev_dir
+            dev_dir,
+            xcode_link,
+            user
         )
         .as_bytes(),
     );
     let cache_path = std::env::temp_dir().join(format!("bedrockc-cver-{}.txt", &key[..16]));
-    if let Ok(s) = std::fs::read_to_string(&cache_path) {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() && !trimmed.contains("(unknown)") {
-            return Ok(trimmed.to_string());
+    if std::fs::symlink_metadata(&cache_path).is_ok_and(|m| m.file_type().is_file()) {
+        if let Ok(s) = std::fs::read_to_string(&cache_path) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !trimmed.contains("(unknown)") {
+                return Ok(trimmed.to_string());
+            }
         }
     }
     let ver = crate::target::clang_version(clang)?;
@@ -98,11 +106,40 @@ pub fn cached_clang_version(clang: &Path) -> Result<String, String> {
 
 pub fn object_cache_key(clang_ver: &str, kind: &str, flags: &[String], payload: &[u8]) -> String {
     let payload_hash = sha256_hex(payload);
+    let env_vars: [(&str, String); 4] = [
+        ("MACOSX_DEPLOYMENT_TARGET", std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_default()),
+        ("SDKROOT", std::env::var("SDKROOT").unwrap_or_default()),
+        ("CPATH", std::env::var("CPATH").unwrap_or_default()),
+        ("C_INCLUDE_PATH", std::env::var("C_INCLUDE_PATH").unwrap_or_default()),
+    ];
     let meta = format!(
-        "bedrockc-obj/v2|{}|{}|{:?}|{}",
-        clang_ver, kind, flags, payload_hash
+        "bedrockc-obj/v3|{}|{}|{:?}|{:?}|{}",
+        clang_ver, kind, flags, env_vars, payload_hash
     );
     sha256_hex(meta.as_bytes())
+}
+
+fn is_valid_cached_obj(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+/// The objects that a build can take from the cache, given its compiler and flags.
+pub struct ObjectCache {
+    pub dir: Option<PathBuf>,
+    pub clang_version: String,
+    pub flags: Vec<String>,
+}
+
+impl ObjectCache {
+    /// What the object for a source is called. None if there is no cache.
+    pub fn key(&self, kind: &str, source: &[u8]) -> Option<String> {
+        self.dir.as_ref()?;
+        Some(object_cache_key(&self.clang_version, kind, &self.flags, source))
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.dir.as_ref().is_some_and(|dir| is_valid_cached_obj(&cache_obj_path(dir, key)))
+    }
 }
 
 /// Hash a C source file AND any local `#include "..."` files recursively so
@@ -127,39 +164,46 @@ pub fn hash_c_file_with_includes(path: &Path) -> Option<String> {
         let text = std::str::from_utf8(&content).ok()?;
         let mut in_block_comment = false;
         for line in text.lines() {
-            let mut s = line;
-            // Strip/track C block comments on this line conservatively
-            let mut cleaned = String::with_capacity(s.len());
-            while !s.is_empty() {
+            // Strip/track C block and line comments while ignoring comment tokens inside string/char literals.
+            let bytes = line.as_bytes();
+            let mut cleaned = String::with_capacity(line.len());
+            let mut i = 0usize;
+            let mut quote: Option<u8> = None;
+            while i < bytes.len() {
                 if in_block_comment {
-                    if let Some(pos) = s.find("*/") {
+                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                         in_block_comment = false;
-                        s = &s[pos + 2..];
+                        i += 2;
                     } else {
-                        s = "";
+                        i += 1;
                     }
+                } else if let Some(q) = quote {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        cleaned.push('\\');
+                        i += 1;
+                        let ch = line[i..].chars().next().unwrap();
+                        cleaned.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        if bytes[i] == q {
+                            quote = None;
+                        }
+                        let ch = line[i..].chars().next().unwrap();
+                        cleaned.push(ch);
+                        i += ch.len_utf8();
+                    }
+                } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    break;
+                } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    in_block_comment = true;
+                    i += 2;
                 } else {
-                    let line_c = s.find("//");
-                    let blk_c = s.find("/*");
-                    match (line_c, blk_c) {
-                        (Some(lc), Some(bc)) if lc < bc => {
-                            cleaned.push_str(&s[..lc]);
-                            s = "";
-                        }
-                        (Some(lc), None) => {
-                            cleaned.push_str(&s[..lc]);
-                            s = "";
-                        }
-                        (_, Some(bc)) => {
-                            cleaned.push_str(&s[..bc]);
-                            in_block_comment = true;
-                            s = &s[bc + 2..];
-                        }
-                        (None, None) => {
-                            cleaned.push_str(s);
-                            s = "";
-                        }
+                    if bytes[i] == b'"' || bytes[i] == b'\'' {
+                        quote = Some(bytes[i]);
                     }
+                    let ch = line[i..].chars().next().unwrap();
+                    cleaned.push(ch);
+                    i += ch.len_utf8();
                 }
             }
             let trimmed = cleaned.trim_start();
@@ -244,7 +288,7 @@ pub fn compile_objects_parallel(
     for (idx, job) in jobs.iter().enumerate() {
         if let (Some(cdir), Some(key)) = (cache_dir, job.key.as_deref()) {
             let cached = cache_obj_path(cdir, key);
-            if cached.is_file() {
+            if is_valid_cached_obj(&cached) {
                 out_paths[idx] = Some(cached);
                 hits += 1;
                 continue;
@@ -315,6 +359,9 @@ fn compile_one(
                 .map_err(|e| format!("failed to write {}: {}", p.display(), e))?;
             p
         }
+        CompileSource::Cached => {
+            return Err("an object was removed from the build cache meanwhile. Build again".to_string());
+        }
         CompileSource::FilePath(p) => p.clone(),
     };
     let tmp_obj = tmp_dir.join(format!("unit_{}.o", idx));
@@ -339,13 +386,12 @@ fn compile_one(
         let dest = cache_obj_path(cdir, key);
         if let Some(parent) = dest.parent() {
             if std::fs::create_dir_all(parent).is_ok() {
-                let stage = parent.join(format!(".tmp-{}-{}.o", std::process::id(), idx));
-                if std::fs::copy(&tmp_obj, &stage).is_ok() {
-                    if std::fs::rename(&stage, &dest).is_ok() {
-                        return Ok(dest);
-                    }
-                    let _ = std::fs::remove_file(&stage);
+                let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let stage = parent.join(format!(".tmp-{}-{}-{}.o", std::process::id(), seq, idx));
+                if std::fs::copy(&tmp_obj, &stage).is_ok() && std::fs::rename(&stage, &dest).is_ok() {
+                    return Ok(dest);
                 }
+                let _ = std::fs::remove_file(&stage);
             }
         }
     }

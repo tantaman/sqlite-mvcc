@@ -7,13 +7,16 @@
  * `dlopen(..., RTLD_LAZY | RTLD_LOCAL)` so both engines execute in-process
  * with zero symbol collision.
  *
+ * With --ring, the same workload goes through sqlite-mvccd or its JavaScript
+ * client instead of straight into the library (see fuzz_ring.h).
+ *
  * Build (release):
- *   clang -O2 -std=c11 -Wall -Wextra -Iinclude tests/fuzz_diff.c \
+ *   clang -O2 -std=c11 -Wall -Wextra -Iinclude tests/fuzz_diff.c tests/fuzz_ring.c \
  *       build/libsqlite_mvcc.a -lpthread -lm -o /tmp/fuzz_diff
  *
  * Build (ASan):
  *   clang -O2 -g -fno-omit-frame-pointer -fsanitize=address -std=c11 \
- *       -Wall -Wextra -Iinclude tests/fuzz_diff.c \
+ *       -Wall -Wextra -Iinclude tests/fuzz_diff.c tests/fuzz_ring.c \
  *       build/asan/libsqlite_mvcc.a -lpthread -lm -o /tmp/fuzz_diff_asan
  */
 
@@ -35,6 +38,7 @@
 
 #include "mvcc_sqlite.h"
 #include "fuzz_common.h"
+#include "fuzz_ring.h"
 
 static char g_tmp_mvcc_path[256];
 static char g_tmp_sys_path[256];
@@ -433,7 +437,7 @@ static bool floats_equal(double a, double b) {
     if (isnan(a) || isnan(b)) return false;
     if (isinf(a) && isinf(b)) return (a > 0) == (b > 0);
     if (isinf(a) || isinf(b)) return false;
-    if (a == b) return true; /* handles +0.0 == -0.0 */
+    if (a == b) return a != 0 || signbit(a) == signbit(b); /* SQL cannot tell -0.0 from 0.0, but the C API can */
     double diff = fabs(a - b);
     double scale = fmax(1.0, fmax(fabs(a), fabs(b)));
     return diff <= 1e-11 * scale;
@@ -693,6 +697,8 @@ typedef struct {
     int queries_per_round;
     bool only_parser;
     bool only_diff;
+    bool only_ivm;
+    bool only_clients;
     int max_print;
     int start_iter;
     int start_round;
@@ -2296,7 +2302,7 @@ static void emit_scalar_expr(Rng *r, StrBuf *sb, const TableDef *t, const char *
  * Differential DML + Savepoint / Transaction Workload
  * ========================================================================= */
 
-#define NUM_DIFF_FAMILIES 20
+#define NUM_DIFF_FAMILIES 22
 
 enum {
     FAM_SINGLE_WHERE_ORD  = 0,
@@ -2318,7 +2324,9 @@ enum {
     FAM_BARE_EXTREME      = 16,
     FAM_INDEXED_RESIDUAL  = 17,
     FAM_ALIAS_SCOPE       = 18,
-    FAM_ROW_RULES         = 19
+    FAM_ROW_RULES         = 19,
+    FAM_IVM_DELTA_MVCC    = 20,
+    FAM_CLIENTS           = 21
 };
 
 typedef struct {
@@ -2365,7 +2373,9 @@ static const char *const FAMILY_NAMES[NUM_DIFF_FAMILIES] = {
     "BARE_COLUMN_MIN_MAX",
     "INDEXED_RESIDUAL",
     "ALIAS_FILTER_OUTER_AGG",
-    "ROW_RULES_CTE_EXISTS"
+    "ROW_RULES_CTE_EXISTS",
+    "IVM_DELTA_MVCC",
+    "MULTI_CLIENT"
 };
 
 static bool exec_dml_both(sqlite3 *mvcc_db, SysSqlite *sys, sys_sqlite3 *sys_db,
@@ -6679,6 +6689,1317 @@ static CmpKind compare_query(sqlite3 *mvcc_db, SysSqlite *sys, sys_sqlite3 *sys_
     return CMP_MATCH;
 }
 
+/* =========================================================================
+ * IVM Delta-over-MVCC Differential Oracle (`query(S_0) + changes == fresh_query(S_k) == Stock SQLite`)
+ *
+ * Exercises `db_engine_pin_current_root`, `db_engine_diff_pins`, `db_conn_open_pinned`,
+ * and `db_tx_diff_watched` across `:memory:`, POSIX CoW, and `mem://` object storage
+ * on randomized schemas (rowid, TEXT PK, composite WITHOUT ROWID, nullable/mixed types):
+ *   1. Diff completeness & zero phantom diffs (exact CoW B+Tree diff vs full scan)
+ *   2. Single-table filter + projection (PK-probe delta)
+ *   3. 2-way equijoin (dual-root join delta with affected-pair dedup)
+ *   4. Correlated EXISTS semi-join (dual-root reverse_pk on pin_prev & pin_curr)
+ *   5. GROUP BY aggregates (COUNT, safe SUM, MIN, MAX — keyed group delta)
+ *   6. Global O(1) arithmetic aggregate (COUNT, safe SUM)
+ *   7. In-commit `db_tx_diff_watched` filtering + ROLLBACK zero-diff verification
+ * ========================================================================= */
+
+static void run_db_conn_query(db_conn *conn, const char *sql, QueryResult *out) {
+    qr_init(out);
+    db_stmt *stmt = NULL;
+    int rc = db_prepare(conn, sql, -1, &stmt, NULL);
+    if (rc != DB_OK) {
+        int ec = db_errcode(conn);
+        out->rc = ec ? ec : rc;
+        out->is_constraint = ((out->rc & 0xFF) == SQLITE_CONSTRAINT);
+        out->errmsg = xstrdup_safe(db_errmsg(conn));
+        if (stmt) db_finalize(stmt);
+        return;
+    }
+    if (!stmt) {
+        out->rc = SQLITE_OK;
+        return;
+    }
+    out->ncols = db_column_count(stmt);
+    for (;;) {
+        rc = db_step_blocking(stmt);
+        if (rc == DB_ROW) {
+            if (out->ncols == 0) out->ncols = db_column_count(stmt);
+            if (out->nrows >= MAX_DIFF_ROWS) {
+                out->truncated = true;
+                break;
+            }
+            Row *r = qr_push_row(out, out->ncols);
+            for (int c = 0; c < out->ncols; c++) {
+                int t = db_column_type(stmt, c);
+                r->cells[c].type = t;
+                if (t == SQLITE_INTEGER) {
+                    r->cells[c].i64 = db_column_int64(stmt, c);
+                } else if (t == SQLITE_FLOAT) {
+                    r->cells[c].f64 = db_column_double(stmt, c);
+                } else if (t == SQLITE_TEXT) {
+                    const char *txt = db_column_text(stmt, c);
+                    int n = db_column_bytes(stmt, c);
+                    if (n < 0) n = 0;
+                    r->cells[c].bytes = (char *)malloc((size_t)n + 1);
+                    if (!r->cells[c].bytes) abort();
+                    if (txt && n > 0) memcpy(r->cells[c].bytes, txt, (size_t)n);
+                    r->cells[c].bytes[n] = '\0';
+                    r->cells[c].len = n;
+                } else if (t == SQLITE_BLOB) {
+                    const void *bl = db_column_blob(stmt, c);
+                    int n = db_column_bytes(stmt, c);
+                    if (n < 0) n = 0;
+                    r->cells[c].bytes = (char *)malloc((size_t)n + 1);
+                    if (!r->cells[c].bytes) abort();
+                    if (bl && n > 0) memcpy(r->cells[c].bytes, bl, (size_t)n);
+                    r->cells[c].bytes[n] = '\0';
+                    r->cells[c].len = n;
+                }
+            }
+        } else if (rc == DB_DONE) {
+            out->rc = SQLITE_OK;
+            break;
+        } else {
+            int ec = db_errcode(conn);
+            out->rc = ec ? ec : rc;
+            out->is_constraint = ((out->rc & 0xFF) == SQLITE_CONSTRAINT);
+            out->errmsg = xstrdup_safe(db_errmsg(conn));
+            break;
+        }
+    }
+    int frc = db_finalize(stmt);
+    if (out->rc == SQLITE_OK && frc != DB_OK && !out->truncated) {
+        int ec = db_errcode(conn);
+        out->rc = ec ? ec : frc;
+        out->is_constraint = ((out->rc & 0xFF) == SQLITE_CONSTRAINT);
+        out->errmsg = xstrdup_safe(db_errmsg(conn));
+    }
+}
+
+static size_t ivm_read_varint(const uint8_t *buf, size_t len, uint64_t *out) {
+    if (len == 0) return 0;
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8 && i < len; i++) {
+        uint8_t b = buf[i];
+        v = (v << 7) | (uint64_t)(b & 0x7fu);
+        if ((b & 0x80u) == 0) {
+            *out = v;
+            return i + 1;
+        }
+    }
+    if (len < 9) return 0;
+    v = (v << 8) | (uint64_t)buf[8];
+    *out = v;
+    return 9;
+}
+
+static void ivm_cell_free(Cell *c) {
+    free(c->bytes);
+    memset(c, 0, sizeof(*c));
+}
+
+static void ivm_cell_copy(Cell *dst, const Cell *src) {
+    *dst = *src;
+    if (src->bytes) {
+        dst->bytes = (char *)malloc((size_t)src->len + 1);
+        if (!dst->bytes) abort();
+        if (src->len > 0) memcpy(dst->bytes, src->bytes, (size_t)src->len);
+        dst->bytes[src->len] = '\0';
+    }
+}
+
+static void ivm_row_free(Row *r) {
+    if (r->cells) {
+        for (int c = 0; c < r->ncols; c++) ivm_cell_free(&r->cells[c]);
+        free(r->cells);
+    }
+    memset(r, 0, sizeof(*r));
+}
+
+static void ivm_row_copy(Row *dst, const Row *src) {
+    dst->ncols = src->ncols;
+    dst->cells = src->ncols > 0 ? (Cell *)calloc((size_t)src->ncols, sizeof(Cell)) : NULL;
+    for (int c = 0; c < src->ncols; c++) {
+        ivm_cell_copy(&dst->cells[c], &src->cells[c]);
+    }
+}
+
+static bool ivm_decode_sqlite_record(const uint8_t *buf, size_t len, int64_t rowid,
+                                     const TableDef *t, Row *out) {
+    memset(out, 0, sizeof(*out));
+    if (!buf || len == 0) return false;
+    uint64_t hdr_len_u64 = 0;
+    size_t hdr_pos = ivm_read_varint(buf, len, &hdr_len_u64);
+    if (hdr_pos == 0 || hdr_len_u64 < hdr_pos || hdr_len_u64 > len) return false;
+    size_t hdr_len = (size_t)hdr_len_u64;
+
+    uint64_t stypes[32];
+    int nst = 0;
+    while (hdr_pos < hdr_len && nst < 32) {
+        uint64_t st = 0;
+        size_t n = ivm_read_varint(buf + hdr_pos, hdr_len - hdr_pos, &st);
+        if (n == 0) return false;
+        hdr_pos += n;
+        stypes[nst++] = st;
+    }
+
+    out->ncols = nst;
+    out->cells = nst > 0 ? (Cell *)calloc((size_t)nst, sizeof(Cell)) : NULL;
+    size_t bpos = hdr_len;
+    for (int i = 0; i < nst; i++) {
+        uint64_t st = stypes[i];
+        Cell *c = &out->cells[i];
+        if (st == 0) {
+            c->type = SQLITE_NULL;
+        } else if (st == 1) {
+            if (bpos + 1 > len) { ivm_row_free(out); return false; }
+            c->type = SQLITE_INTEGER;
+            c->i64 = (int64_t)(int8_t)buf[bpos++];
+        } else if (st == 2) {
+            if (bpos + 2 > len) { ivm_row_free(out); return false; }
+            uint16_t u = ((uint16_t)buf[bpos] << 8) | (uint16_t)buf[bpos + 1];
+            bpos += 2;
+            c->type = SQLITE_INTEGER;
+            c->i64 = (int64_t)(int16_t)u;
+        } else if (st == 3) {
+            if (bpos + 3 > len) { ivm_row_free(out); return false; }
+            uint32_t u = ((uint32_t)buf[bpos] << 16) | ((uint32_t)buf[bpos + 1] << 8) | (uint32_t)buf[bpos + 2];
+            if (u & 0x800000u) u |= 0xFF000000u;
+            bpos += 3;
+            c->type = SQLITE_INTEGER;
+            c->i64 = (int64_t)(int32_t)u;
+        } else if (st == 4) {
+            if (bpos + 4 > len) { ivm_row_free(out); return false; }
+            uint32_t u = ((uint32_t)buf[bpos] << 24) | ((uint32_t)buf[bpos + 1] << 16) |
+                         ((uint32_t)buf[bpos + 2] << 8) | (uint32_t)buf[bpos + 3];
+            bpos += 4;
+            c->type = SQLITE_INTEGER;
+            c->i64 = (int64_t)(int32_t)u;
+        } else if (st == 5) {
+            if (bpos + 6 > len) { ivm_row_free(out); return false; }
+            uint64_t u = ((uint64_t)buf[bpos] << 40) | ((uint64_t)buf[bpos + 1] << 32) |
+                         ((uint64_t)buf[bpos + 2] << 24) | ((uint64_t)buf[bpos + 3] << 16) |
+                         ((uint64_t)buf[bpos + 4] << 8) | (uint64_t)buf[bpos + 5];
+            if (u & (1ULL << 47)) u |= 0xFFFF000000000000ULL;
+            bpos += 6;
+            c->type = SQLITE_INTEGER;
+            c->i64 = (int64_t)u;
+        } else if (st == 6) {
+            if (bpos + 8 > len) { ivm_row_free(out); return false; }
+            uint64_t u = 0;
+            for (int k = 0; k < 8; k++) u = (u << 8) | (uint64_t)buf[bpos++];
+            c->type = SQLITE_INTEGER;
+            c->i64 = (int64_t)u;
+        } else if (st == 7) {
+            if (bpos + 8 > len) { ivm_row_free(out); return false; }
+            uint64_t u = 0;
+            for (int k = 0; k < 8; k++) u = (u << 8) | (uint64_t)buf[bpos++];
+            double d = 0.0;
+            memcpy(&d, &u, sizeof(d));
+            c->type = SQLITE_FLOAT;
+            c->f64 = d;
+        } else if (st == 8) {
+            c->type = SQLITE_INTEGER;
+            c->i64 = 0;
+        } else if (st == 9) {
+            c->type = SQLITE_INTEGER;
+            c->i64 = 1;
+        } else if (st >= 12) {
+            bool is_text = (st & 1u) != 0;
+            size_t slen = (size_t)((st - (is_text ? 13u : 12u)) / 2u);
+            if (bpos + slen > len) { ivm_row_free(out); return false; }
+            c->type = is_text ? SQLITE_TEXT : SQLITE_BLOB;
+            c->len = (int)slen;
+            c->bytes = (char *)malloc(slen + 1);
+            if (!c->bytes) abort();
+            if (slen > 0) memcpy(c->bytes, buf + bpos, slen);
+            c->bytes[slen] = '\0';
+            bpos += slen;
+        } else {
+            ivm_row_free(out);
+            return false;
+        }
+    }
+
+    /* SQLite stores NULL in the record slot of an INTEGER PRIMARY KEY rowid alias. */
+    if (t && !t->without_rowid && t->cols[0].type == COL_INTEGER &&
+        out->ncols > 0 && out->cells[0].type == SQLITE_NULL) {
+        out->cells[0].type = SQLITE_INTEGER;
+        out->cells[0].i64 = rowid;
+    }
+    return true;
+}
+
+static void ivm_emit_cell_literal(StrBuf *sb, const Cell *c) {
+    switch (c->type) {
+    case SQLITE_NULL:
+        sb_append(sb, "NULL");
+        break;
+    case SQLITE_INTEGER:
+        if (c->i64 == INT64_MIN) {
+            sb_append(sb, "(-9223372036854775807 - 1)");
+        } else {
+            sb_printf(sb, "%" PRId64, c->i64);
+        }
+        break;
+    case SQLITE_FLOAT: {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.17g", c->f64);
+        sb_append(sb, buf);
+        if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) {
+            sb_append(sb, ".0");
+        }
+        break;
+    }
+    case SQLITE_TEXT:
+        sb_append_ch(sb, '\'');
+        for (int i = 0; i < c->len; i++) {
+            if (c->bytes[i] == '\'') sb_append(sb, "''");
+            else sb_append_ch(sb, c->bytes[i]);
+        }
+        sb_append_ch(sb, '\'');
+        break;
+    case SQLITE_BLOB: {
+        static const char hex[] = "0123456789ABCDEF";
+        sb_append(sb, "X'");
+        for (int i = 0; i < c->len; i++) {
+            unsigned char b = (unsigned char)c->bytes[i];
+            sb_append_ch(sb, hex[b >> 4]);
+            sb_append_ch(sb, hex[b & 0xF]);
+        }
+        sb_append_ch(sb, '\'');
+        break;
+    }
+    default:
+        sb_append(sb, "NULL");
+        break;
+    }
+}
+
+typedef struct {
+    int kind;
+    int table_idx;
+    int64_t rowid;
+    bool has_old;
+    bool has_new;
+    Row old_row;
+    Row new_row;
+} IvmDecodedDiff;
+
+typedef struct {
+    const Schema *sc;
+    IvmDecodedDiff *items;
+    size_t count;
+    size_t cap;
+    int decode_errors;
+} IvmDiffCollector;
+
+static void ivm_collector_free(IvmDiffCollector *c) {
+    for (size_t i = 0; i < c->count; i++) {
+        if (c->items[i].has_old) ivm_row_free(&c->items[i].old_row);
+        if (c->items[i].has_new) ivm_row_free(&c->items[i].new_row);
+    }
+    free(c->items);
+    memset(c, 0, sizeof(*c));
+}
+
+static int ivm_diff_collect_cb(void *ud, const db_diff_entry *e) {
+    IvmDiffCollector *col = (IvmDiffCollector *)ud;
+    if (!e || !e->name) return 0;
+    if (e->kind != DB_DIFF_ROW_INSERT && e->kind != DB_DIFF_ROW_DELETE && e->kind != DB_DIFF_ROW_UPDATE) {
+        return 0;
+    }
+    int tidx = -1;
+    for (int i = 0; i < col->sc->ntables; i++) {
+        if (strcmp(col->sc->tables[i].name, e->name) == 0) {
+            tidx = i;
+            break;
+        }
+    }
+    if (tidx < 0) return 0;
+    if (col->count >= col->cap) {
+        size_t ncap = col->cap ? col->cap * 2 : 32;
+        IvmDecodedDiff *ni = (IvmDecodedDiff *)realloc(col->items, ncap * sizeof(IvmDecodedDiff));
+        if (!ni) abort();
+        col->items = ni;
+        col->cap = ncap;
+    }
+    IvmDecodedDiff *d = &col->items[col->count++];
+    memset(d, 0, sizeof(*d));
+    d->kind = e->kind;
+    d->table_idx = tidx;
+    d->rowid = e->rowid;
+    const TableDef *t = &col->sc->tables[tidx];
+    if (e->old_bytes && e->old_len > 0) {
+        if (ivm_decode_sqlite_record(e->old_bytes, e->old_len, e->rowid, t, &d->old_row)) {
+            d->has_old = true;
+        } else {
+            col->decode_errors++;
+        }
+    }
+    if (e->new_bytes && e->new_len > 0) {
+        if (ivm_decode_sqlite_record(e->new_bytes, e->new_len, e->rowid, t, &d->new_row)) {
+            d->has_new = true;
+        } else {
+            col->decode_errors++;
+        }
+    }
+    return 0;
+}
+
+static void ivm_extract_pk_row(const TableDef *t, const Row *full_row, Row *pk_out) {
+    pk_out->ncols = t->npk_cols;
+    pk_out->cells = (Cell *)calloc((size_t)t->npk_cols, sizeof(Cell));
+    if (!pk_out->cells) abort();
+    for (int k = 0; k < t->npk_cols; k++) {
+        int ci = t->pk_col[k];
+        if (ci < full_row->ncols) {
+            ivm_cell_copy(&pk_out->cells[k], &full_row->cells[ci]);
+        } else {
+            pk_out->cells[k].type = SQLITE_NULL;
+        }
+    }
+}
+
+static void ivm_emit_pk_where(StrBuf *sb, const TableDef *t, const char *alias, const Row *pk_row) {
+    for (int k = 0; k < t->npk_cols; k++) {
+        if (k > 0) sb_append(sb, " AND ");
+        if (alias && alias[0]) sb_printf(sb, "%s.", alias);
+        sb_printf(sb, "%s IS ", t->cols[t->pk_col[k]].name);
+        ivm_emit_cell_literal(sb, &pk_row->cells[k]);
+    }
+}
+
+static void ivm_emit_pk_select(StrBuf *sb, const TableDef *t, const char *alias) {
+    for (int k = 0; k < t->npk_cols; k++) {
+        if (k > 0) sb_append(sb, ", ");
+        if (alias && alias[0]) sb_printf(sb, "%s.", alias);
+        sb_append(sb, t->cols[t->pk_col[k]].name);
+    }
+}
+
+/* Deduplicated RowSet for collecting unique touched PKs / (a_pk, b_pk) pairs / group keys. */
+typedef struct {
+    Row *rows;
+    size_t count;
+    size_t cap;
+} IvmKeySet;
+
+static void ivm_keyset_free(IvmKeySet *ks) {
+    for (size_t i = 0; i < ks->count; i++) ivm_row_free(&ks->rows[i]);
+    free(ks->rows);
+    memset(ks, 0, sizeof(*ks));
+}
+
+static bool ivm_pk_rows_equal(const TableDef *t, const Row *a, const Row *b) {
+    if (a->ncols != b->ncols) return false;
+    for (int c = 0; c < a->ncols; c++) {
+        const Cell *ca = &a->cells[c];
+        const Cell *cb = &b->cells[c];
+        bool use_nc = (t && c < t->npk_cols && t->cols[t->pk_col[c]].coll == COLL_NOCASE);
+        if (use_nc && ca->type == SQLITE_TEXT && cb->type == SQLITE_TEXT) {
+            if (ca->len != cb->len) return false;
+            for (int j = 0; j < ca->len; j++) {
+                if (tolower((unsigned char)ca->bytes[j]) != tolower((unsigned char)cb->bytes[j])) return false;
+            }
+        } else if (!cells_equal(ca, cb, NULL)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ivm_keyset_add(IvmKeySet *ks, const Row *r, const TableDef *nocase_tbl, int nocase_col) {
+    for (size_t i = 0; i < ks->count; i++) {
+        bool eq = (ks->rows[i].ncols == r->ncols);
+        for (int c = 0; eq && c < r->ncols; c++) {
+            const Cell *a = &ks->rows[i].cells[c];
+            const Cell *b = &r->cells[c];
+            bool use_nc = false;
+            if (nocase_tbl) {
+                int col_i = (nocase_col >= 0) ? nocase_col : nocase_tbl->pk_col[c];
+                if (col_i >= 0 && col_i < nocase_tbl->ncols && nocase_tbl->cols[col_i].coll == COLL_NOCASE) {
+                    use_nc = true;
+                }
+            }
+            if (use_nc && a->type == SQLITE_TEXT && b->type == SQLITE_TEXT) {
+                if (a->len != b->len) { eq = false; break; }
+                for (int j = 0; j < a->len; j++) {
+                    if (tolower((unsigned char)a->bytes[j]) != tolower((unsigned char)b->bytes[j])) {
+                        eq = false; break;
+                    }
+                }
+            } else {
+                if (!cells_equal(a, b, NULL)) eq = false;
+            }
+        }
+        if (eq) return;
+    }
+    if (ks->count >= ks->cap) {
+        size_t ncap = ks->cap ? ks->cap * 2 : 16;
+        Row *nr = (Row *)realloc(ks->rows, ncap * sizeof(Row));
+        if (!nr) abort();
+        ks->rows = nr;
+        ks->cap = ncap;
+    }
+    ivm_row_copy(&ks->rows[ks->count++], r);
+}
+
+static bool ivm_multiset_retract(QueryResult *view, const QueryResult *to_del) {
+    for (size_t i = 0; i < to_del->nrows; i++) {
+        bool found = false;
+        for (size_t j = 0; j < view->nrows; j++) {
+            if (rows_equal(&view->rows[j], &to_del->rows[i], NULL)) {
+                ivm_row_free(&view->rows[j]);
+                if (j + 1 < view->nrows) {
+                    view->rows[j] = view->rows[view->nrows - 1];
+                }
+                view->nrows--;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+static void ivm_multiset_insert(QueryResult *view, const QueryResult *to_add) {
+    if (view->ncols == 0 && to_add->ncols > 0) view->ncols = to_add->ncols;
+    for (size_t i = 0; i < to_add->nrows; i++) {
+        if (view->nrows >= view->cap) {
+            size_t nc = view->cap ? view->cap * 2 : 16;
+            Row *nr = (Row *)realloc(view->rows, nc * sizeof(Row));
+            if (!nr) abort();
+            view->rows = nr;
+            view->cap = nc;
+        }
+        ivm_row_copy(&view->rows[view->nrows++], &to_add->rows[i]);
+    }
+}
+
+static bool ivm_exec_both(db_conn *conn, SysSqlite *sys, sys_sqlite3 *sys_db, const char *sql) {
+    QueryResult rm, rs;
+    run_db_conn_query(conn, sql, &rm);
+    run_sys_query(sys, sys_db, sql, &rs);
+    bool mok = (rm.rc == SQLITE_OK);
+    bool sok = (rs.rc == SQLITE_OK);
+    qr_free(&rm);
+    qr_free(&rs);
+    return mok == sok;
+}
+
+typedef struct {
+    int total;
+    int saw_t0;
+    int saw_other;
+} TxWatchAcc;
+
+static int ivm_tx_watch_cb(void *ud, const db_diff_entry *e) {
+    TxWatchAcc *a = (TxWatchAcc *)ud;
+    if (!e || !e->name) return 0;
+    if (e->kind != DB_DIFF_ROW_INSERT && e->kind != DB_DIFF_ROW_DELETE && e->kind != DB_DIFF_ROW_UPDATE) {
+        return 0;
+    }
+    a->total++;
+    if (strcmp(e->name, "t0") == 0) a->saw_t0++;
+    else a->saw_other++;
+    return 0;
+}
+
+/* SQLite ORDER BY storage-class comparator: NULL < INTEGER/REAL < TEXT < BLOB. */
+static int ivm_sqlite_type_rank(int t) {
+    switch (t) {
+    case SQLITE_NULL:    return 0;
+    case SQLITE_INTEGER:
+    case SQLITE_FLOAT:   return 1;
+    case SQLITE_TEXT:    return 2;
+    case SQLITE_BLOB:    return 3;
+    default:             return 4;
+    }
+}
+
+static int ivm_sqlite_cell_cmp(const Cell *a, const Cell *b) {
+    int ra = ivm_sqlite_type_rank(a->type);
+    int rb = ivm_sqlite_type_rank(b->type);
+    if (ra != rb) return (ra < rb) ? -1 : 1;
+    if (a->type == SQLITE_INTEGER && b->type == SQLITE_FLOAT) {
+        double da = (double)a->i64;
+        if (da < b->f64) return -1;
+        if (da > b->f64) return 1;
+        return 0;
+    }
+    if (a->type == SQLITE_FLOAT && b->type == SQLITE_INTEGER) {
+        double db = (double)b->i64;
+        if (a->f64 < db) return -1;
+        if (a->f64 > db) return 1;
+        return 0;
+    }
+    return cell_canon_cmp(a, b);
+}
+
+/* Comparator for Top-K rows in `ORDER BY g_expr DESC, pk0 ASC [, pk1 ASC]` (last col is g_expr,
+ * first npk_cols are PK columns — matches View 5 projection!). */
+static int ivm_topk_row_cmp(const Row *a, const Row *b, const TableDef *ta) {
+    int gcol = ta->npk_cols;
+    /* Column `gcol` is DESC (SQLite sort order: NULL < INT/REAL < TEXT < BLOB). */
+    int c = ivm_sqlite_cell_cmp(&a->cells[gcol], &b->cells[gcol]);
+    if (c != 0) return -c; /* DESC */
+    for (int k = 0; k < ta->npk_cols; k++) {
+        c = ivm_sqlite_cell_cmp(&a->cells[k], &b->cells[k]);
+        if (c != 0) return c; /* ASC */
+    }
+    return 0;
+}
+
+static void ivm_topk_sort(QueryResult *qr, const TableDef *ta) {
+    for (size_t i = 1; i < qr->nrows; i++) {
+        Row key = qr->rows[i];
+        size_t j = i;
+        while (j > 0 && ivm_topk_row_cmp(&qr->rows[j - 1], &key, ta) > 0) {
+            qr->rows[j] = qr->rows[j - 1];
+            j--;
+        }
+        qr->rows[j] = key;
+    }
+}
+
+/* Emit strict lexicographic keyset seek predicate strictly AFTER `cutoff` row in `ORDER BY g_expr DESC, pk ASC`.
+ * Uses unary `+` to strip column affinity so SQLite compares raw storage classes identically to ORDER BY. */
+static void ivm_emit_topk_seek_after(StrBuf *sb, const TableDef *ta, const char *g_expr, const Row *cutoff) {
+    int gcol = ta->npk_cols;
+    const Cell *gc = &cutoff->cells[gcol];
+    /* Note: in SQLite DESC order, non-NULLs come first, NULLs last.
+     * - If cutoff g is NULL: only rows with g IS NULL and pk > cutoff.pk come after.
+     * - If cutoff g is non-NULL: rows with (+g < cutoff.g) OR (g IS NULL) OR (+g = cutoff.g AND +pk > cutoff.pk) come after! */
+    if (gc->type == SQLITE_NULL) {
+        sb_printf(sb, "(%s IS NULL AND (", g_expr);
+    } else {
+        sb_printf(sb, "(((+%s) < ", g_expr);
+        ivm_emit_cell_literal(sb, gc);
+        sb_printf(sb, ") OR (%s IS NULL) OR ((+%s) = ", g_expr, g_expr);
+        ivm_emit_cell_literal(sb, gc);
+        sb_append(sb, " AND (");
+    }
+    if (ta->npk_cols == 1) {
+        sb_printf(sb, "(+a.%s) > ", ta->cols[ta->pk_col[0]].name);
+        ivm_emit_cell_literal(sb, &cutoff->cells[0]);
+    } else {
+        sb_printf(sb, "((+a.%s) > ", ta->cols[ta->pk_col[0]].name);
+        ivm_emit_cell_literal(sb, &cutoff->cells[0]);
+        sb_printf(sb, ") OR ((+a.%s) = ", ta->cols[ta->pk_col[0]].name);
+        ivm_emit_cell_literal(sb, &cutoff->cells[0]);
+        sb_printf(sb, " AND (+a.%s) > ", ta->cols[ta->pk_col[1]].name);
+        ivm_emit_cell_literal(sb, &cutoff->cells[1]);
+        sb_append_ch(sb, ')');
+    }
+    sb_append(sb, gc->type == SQLITE_NULL ? "))" : ")))");
+}
+
+static void run_diff_ivm_delta_mvcc(Rng *rng, SysSqlite *sys, int round,
+                                    DiffStats *stats, const Config *cfg) {
+    Schema sc;
+    gen_schema(rng, &sc);
+    if (sc.ntables < 2) return;
+
+    const char *backend_names[3] = { ":memory:", "posix_cow", "mem_obj" };
+    int backend_kind = round % 3;
+    char uri[256];
+    char posix_path[256];
+    posix_path[0] = '\0';
+    if (backend_kind == 0) {
+        snprintf(uri, sizeof(uri), ":memory:");
+    } else if (backend_kind == 1) {
+        snprintf(posix_path, sizeof(posix_path), "/tmp/fuzz_ivm_r%d_%ld.db", round, (long)getpid());
+        unlink_db_files(posix_path);
+        snprintf(uri, sizeof(uri), "%s", posix_path);
+    } else {
+        snprintf(uri, sizeof(uri), "mem://fuzz_ivm_%016" PRIx64 "_%d/db", cfg->seed, round);
+    }
+
+    db_engine *eng = NULL;
+    db_worker *wrk = NULL;
+    db_conn *conn = NULL;
+    sys_sqlite3 *sys_db = NULL;
+
+    if (db_engine_open(uri, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &eng) != DB_OK || !eng) {
+        fprintf(stderr, "IVM fuzz: db_engine_open(%s) failed on round %d\n", uri, round);
+        abort();
+    }
+    wrk = db_worker_create(0);
+    if (!wrk || db_conn_open(eng, wrk, &conn) != DB_OK || !conn) {
+        fprintf(stderr, "IVM fuzz: db_conn_open failed on round %d\n", round);
+        abort();
+    }
+    if (sys->open(":memory:", &sys_db) != SQLITE_OK || !sys_db) {
+        fprintf(stderr, "IVM fuzz: sys open failed on round %d\n", round);
+        abort();
+    }
+
+    StrBuf sql, pred_a, pred_b, q_view[6], ctx_buf;
+    sb_init(&sql);
+    sb_init(&pred_a);
+    sb_init(&pred_b);
+    sb_init(&ctx_buf);
+    for (int v = 0; v < 6; v++) sb_init(&q_view[v]);
+
+    /* 1. Apply schema & seed rows per table (every 5th round seeds 150..200 rows to force
+     *    multi-level B+Tree splits & verify CoW subtree pruning in `db_engine_diff_pins`!) */
+    bool big_tree_round = (round % 5 == 0);
+    bool setup_ok = true;
+    for (int ti = 0; ti < sc.ntables; ti++) {
+        emit_create_table_sql(&sc.tables[ti], &sql);
+        sb_append(&ctx_buf, sql.data);
+        sb_append(&ctx_buf, ";\n");
+        if (!ivm_exec_both(conn, sys, sys_db, sql.data)) setup_ok = false;
+    }
+    for (int ii = 0; ii < sc.nindexes; ii++) {
+        emit_create_index_sql(&sc, &sc.indexes[ii], &sql);
+        if (!ivm_exec_both(conn, sys, sys_db, sql.data)) setup_ok = false;
+    }
+    for (int ti = 0; ti < sc.ntables && setup_ok; ti++) {
+        TableDef *t = &sc.tables[ti];
+        int nrows = (big_tree_round && ti == 0) ? rng_int(rng, 150, 200) : rng_int(rng, 18, 36);
+        (void)ivm_exec_both(conn, sys, sys_db, "BEGIN");
+        for (int r = 0; r < nrows; r++) {
+            sb_reset(&sql);
+            sb_printf(&sql, "INSERT INTO %s VALUES (", t->name);
+            emit_safe_pk_val(rng, &sql, t, t->next_pk++);
+            for (int ci = 1; ci < t->ncols; ci++) {
+                sb_append(&sql, ", ");
+                emit_edge_literal(rng, &sql, t->cols[ci].type, !t->cols[ci].not_null, true);
+            }
+            sb_append_ch(&sql, ')');
+            (void)ivm_exec_both(conn, sys, sys_db, sql.data);
+        }
+        (void)ivm_exec_both(conn, sys, sys_db, "COMMIT");
+    }
+
+    if (!setup_ok) {
+        goto cleanup;
+    }
+
+    /* 2. Build 5 randomized IVM views over t0 & t1 */
+    const TableDef *ta = &sc.tables[0];
+    const TableDef *tb = &sc.tables[1];
+
+    sb_reset(&pred_a);
+    emit_where_pred(rng, &pred_a, ta, "a", 1);
+    sb_reset(&pred_b);
+    emit_where_pred(rng, &pred_b, tb, "b", 1);
+
+    /* View 0: Single-table filter + projection */
+    sb_reset(&q_view[0]);
+    sb_append(&q_view[0], "SELECT ");
+    ivm_emit_pk_select(&q_view[0], ta, "a");
+    sb_printf(&q_view[0], ", a.c1, a.c2, COALESCE(a.c3, 'nil') FROM %s AS a WHERE (%s)",
+              ta->name, pred_a.data);
+
+    /* View 1: 2-way equijoin t0 JOIN t1 ON a.c1 = b.c1 */
+    sb_reset(&q_view[1]);
+    sb_append(&q_view[1], "SELECT ");
+    ivm_emit_pk_select(&q_view[1], ta, "a");
+    sb_append(&q_view[1], ", ");
+    ivm_emit_pk_select(&q_view[1], tb, "b");
+    sb_printf(&q_view[1], ", a.c1, b.c2 FROM %s AS a JOIN %s AS b ON a.c1 = b.c1 WHERE (%s) AND (%s)",
+              ta->name, tb->name, pred_a.data, pred_b.data);
+
+    /* View 2: Correlated EXISTS semi-join */
+    sb_reset(&q_view[2]);
+    sb_append(&q_view[2], "SELECT ");
+    ivm_emit_pk_select(&q_view[2], ta, "a");
+    sb_printf(&q_view[2], ", a.c1, a.c2 FROM %s AS a WHERE (%s) AND EXISTS "
+              "(SELECT 1 FROM %s AS b WHERE b.c1 = a.c1 AND (%s))",
+              ta->name, pred_a.data, tb->name, pred_b.data);
+
+    /* View 3: GROUP BY aggregates (COUNT, safe SUM, MIN, MAX) on t0.c1 */
+    bool g_nocase = (ta->cols[1].coll == COLL_NOCASE);
+    const char *g_expr = g_nocase ? "LOWER(a.c1)" : "a.c1";
+    sb_reset(&q_view[3]);
+    sb_printf(&q_view[3],
+              "SELECT %s, COUNT(*), "
+              "SUM(CASE WHEN TYPEOF(a.c1) = 'integer' AND a.c1 BETWEEN -1000000000 AND 1000000000 THEN a.c1 ELSE 0 END), "
+              "MIN(a.id), MAX(a.id) "
+              "FROM %s AS a WHERE (%s) GROUP BY %s",
+              g_expr, ta->name, pred_a.data, g_expr);
+
+    /* View 4: Global O(1) arithmetic aggregate (COUNT, safe SUM) on t0 */
+    sb_reset(&q_view[4]);
+    sb_printf(&q_view[4],
+              "SELECT COUNT(*), COALESCE(SUM(CASE WHEN TYPEOF(a.c1) = 'integer' AND a.c1 BETWEEN -1000000000 AND 1000000000 THEN a.c1 ELSE 0 END), 0) "
+              "FROM %s AS a WHERE (%s)",
+              ta->name, pred_a.data);
+
+    /* View 5: Tier-3 Invalidation (`ORDER BY ... LIMIT 5` with deterministic PK tie-breaker) */
+    sb_reset(&q_view[5]);
+    sb_append(&q_view[5], "SELECT ");
+    ivm_emit_pk_select(&q_view[5], ta, "a");
+    sb_printf(&q_view[5], ", %s FROM %s AS a WHERE (%s) ORDER BY %s DESC, ",
+              g_expr, ta->name, pred_a.data, g_expr);
+    ivm_emit_pk_select(&q_view[5], ta, "a");
+    sb_append(&q_view[5], " ASC LIMIT 5");
+
+    /* 3. Pin initial root S_0 and hydrate all 6 incremental views */
+    db_root_pin *pin_prev = NULL;
+    if (db_engine_pin_current_root(eng, &pin_prev) != DB_OK || !pin_prev) {
+        fprintf(stderr, "IVM fuzz: pin S_0 failed\n");
+        abort();
+    }
+    db_conn *conn_init = NULL;
+    if (db_conn_open_pinned(eng, wrk, pin_prev, &conn_init) != DB_OK || !conn_init) {
+        fprintf(stderr, "IVM fuzz: open_pinned S_0 failed\n");
+        abort();
+    }
+
+    QueryResult v_inc[6];
+    for (int v = 0; v < 6; v++) {
+        run_db_conn_query(conn_init, q_view[v].data, &v_inc[v]);
+    }
+    db_conn_close(conn_init);
+    conn_init = NULL;
+
+    /* 4. Run 5 randomized mutation waves per round */
+    const int n_waves = 5;
+    for (int wave = 0; wave < n_waves; wave++) {
+        int n_ops = rng_int(rng, 2, 5);
+        bool do_tx_watch = (wave % 2 == 0);
+        bool do_rollback = do_tx_watch && rng_prob(rng, 1, 3);
+
+        if (do_tx_watch) {
+            (void)ivm_exec_both(conn, sys, sys_db, "BEGIN");
+        }
+        for (int op = 0; op < n_ops; op++) {
+            /* Inject explicit coalescing bursts (insert+delete or insert+update) 25% of the time */
+            if (op == 0 && rng_prob(rng, 1, 4)) {
+                int tmp_pk = sc.tables[0].next_pk++;
+                StrBuf pk_lit;
+                sb_init(&pk_lit);
+                emit_safe_pk_val(rng, &pk_lit, &sc.tables[0], tmp_pk);
+                sb_reset(&sql);
+                sb_printf(&sql, "INSERT OR IGNORE INTO t0 VALUES (%s", pk_lit.data);
+                for (int ci = 1; ci < sc.tables[0].ncols; ci++) {
+                    sb_append(&sql, ", ");
+                    emit_edge_literal(rng, &sql, sc.tables[0].cols[ci].type, !sc.tables[0].cols[ci].not_null, true);
+                }
+                sb_append_ch(&sql, ')');
+                (void)ivm_exec_both(conn, sys, sys_db, sql.data);
+                sb_reset(&sql);
+                if (rng_prob(rng, 1, 2)) {
+                    sb_printf(&sql, "DELETE FROM t0 WHERE id IS %s", pk_lit.data);
+                } else {
+                    sb_printf(&sql, "UPDATE t0 SET c1 = %d WHERE id IS %s", rng_int(rng, -3, 10), pk_lit.data);
+                }
+                (void)ivm_exec_both(conn, sys, sys_db, sql.data);
+                sb_free(&pk_lit);
+                continue;
+            }
+            if (do_tx_watch && op == 1 && rng_prob(rng, 1, 2)) {
+                (void)ivm_exec_both(conn, sys, sys_db, "SAVEPOINT ivm_sp");
+                gen_dml_stmt(rng, &sc, &sql);
+                (void)ivm_exec_both(conn, sys, sys_db, sql.data);
+                (void)ivm_exec_both(conn, sys, sys_db, "ROLLBACK TO ivm_sp");
+                (void)ivm_exec_both(conn, sys, sys_db, "RELEASE ivm_sp");
+                continue;
+            }
+            gen_dml_stmt(rng, &sc, &sql);
+            (void)ivm_exec_both(conn, sys, sys_db, sql.data);
+        }
+
+        if (do_tx_watch) {
+            /* Exercise `db_tx_diff_watched` filtering strictly to `t0` before COMMIT/ROLLBACK */
+            const char *watched[1] = { "t0" };
+            TxWatchAcc tw = { 0, 0, 0 };
+            db_diff_stats tw_st;
+            memset(&tw_st, 0, sizeof(tw_st));
+            int wrc = db_tx_diff_watched(conn, watched, 1, ivm_tx_watch_cb, &tw, &tw_st);
+            bool watch_ok = (wrc == DB_OK && tw.saw_other == 0);
+            QueryResult dummy_ok = {0}, dummy_bad = {0};
+            dummy_ok.rc = SQLITE_OK;
+            dummy_bad.rc = watch_ok ? SQLITE_OK : SQLITE_ERROR;
+            if (!watch_ok) dummy_bad.errmsg = xstrdup_safe("db_tx_diff_watched failed or leaked unwatched table");
+            record_feature_result(stats, cfg, round, FAM_IVM_DELTA_MVCC,
+                                  "tx_diff_watched", "db_tx_diff_watched(t0)", ctx_buf.data,
+                                  &dummy_bad, &dummy_ok, watch_ok ? CMP_MATCH : CMP_MVCC_ERR_SYS_OK, 0);
+            qr_free(&dummy_bad);
+
+            if (do_rollback) {
+                (void)ivm_exec_both(conn, sys, sys_db, "ROLLBACK");
+            } else {
+                (void)ivm_exec_both(conn, sys, sys_db, "COMMIT");
+            }
+        }
+
+        /* Pin S_k, compute CoW B+Tree diff S_{k-1} -> S_k, open pinned snapshots */
+        db_root_pin *pin_curr = NULL;
+        if (db_engine_pin_current_root(eng, &pin_curr) != DB_OK || !pin_curr) {
+            fprintf(stderr, "IVM fuzz: pin S_k failed\n");
+            abort();
+        }
+        IvmDiffCollector col;
+        memset(&col, 0, sizeof(col));
+        col.sc = &sc;
+        db_diff_stats dst;
+        memset(&dst, 0, sizeof(dst));
+        int drc = db_engine_diff_pins(eng, pin_prev, pin_curr, DB_DIFF_DEFAULT,
+                                      ivm_diff_collect_cb, &col, &dst);
+
+        if (drc != DB_OK || col.decode_errors > 0 || (do_rollback && dst.entry_count != 0)) {
+            QueryResult rbad = {0}, rok = {0};
+            rbad.rc = SQLITE_ERROR;
+            char em[256];
+            snprintf(em, sizeof(em), "diff_pins rc=%d decode_err=%d entries=%" PRIu64 " rollback=%d backend=%s",
+                     drc, col.decode_errors, dst.entry_count, do_rollback ? 1 : 0, backend_names[backend_kind]);
+            rbad.errmsg = xstrdup_safe(em);
+            rok.rc = SQLITE_OK;
+            record_feature_result(stats, cfg, round, FAM_IVM_DELTA_MVCC,
+                                  "diff_pins", em, ctx_buf.data, &rbad, &rok, CMP_MVCC_ERR_SYS_OK, 0);
+            qr_free(&rbad);
+            ivm_collector_free(&col);
+            db_root_pin_release(pin_prev);
+            pin_prev = pin_curr;
+            continue;
+        }
+
+        db_conn *conn_prev = NULL, *conn_curr = NULL;
+        if (db_conn_open_pinned(eng, wrk, pin_prev, &conn_prev) != DB_OK ||
+            db_conn_open_pinned(eng, wrk, pin_curr, &conn_curr) != DB_OK) {
+            fprintf(stderr, "IVM fuzz: open_pinned prev/curr failed\n");
+            abort();
+        }
+
+        /* Collect unique touched PKs per table (0..ntables-1) and touched group keys for t0 */
+        IvmKeySet touched_pks[MAX_TABLES];
+        memset(touched_pks, 0, sizeof(touched_pks));
+        IvmKeySet touched_groups;
+        memset(&touched_groups, 0, sizeof(touched_groups));
+        IvmKeySet touched_tb_c1;
+        memset(&touched_tb_c1, 0, sizeof(touched_tb_c1));
+
+        for (size_t i = 0; i < col.count; i++) {
+            const IvmDecodedDiff *d = &col.items[i];
+            const TableDef *t = &sc.tables[d->table_idx];
+            if (d->has_old) {
+                Row pk;
+                ivm_extract_pk_row(t, &d->old_row, &pk);
+                ivm_keyset_add(&touched_pks[d->table_idx], &pk, t, -1);
+                ivm_row_free(&pk);
+                if (d->table_idx == 0 && d->old_row.ncols > 1) {
+                    Row gk = { .ncols = 1, .cells = &d->old_row.cells[1] };
+                    ivm_keyset_add(&touched_groups, &gk, ta, 1);
+                }
+                if (d->table_idx == 1 && d->old_row.ncols > 1 && d->old_row.cells[1].type != SQLITE_NULL) {
+                    Row jk = { .ncols = 1, .cells = &d->old_row.cells[1] };
+                    ivm_keyset_add(&touched_tb_c1, &jk, tb, 1);
+                }
+            }
+            if (d->has_new) {
+                Row pk;
+                ivm_extract_pk_row(t, &d->new_row, &pk);
+                ivm_keyset_add(&touched_pks[d->table_idx], &pk, t, -1);
+                ivm_row_free(&pk);
+                if (d->table_idx == 0 && d->new_row.ncols > 1) {
+                    Row gk = { .ncols = 1, .cells = &d->new_row.cells[1] };
+                    ivm_keyset_add(&touched_groups, &gk, ta, 1);
+                }
+                if (d->table_idx == 1 && d->new_row.ncols > 1 && d->new_row.cells[1].type != SQLITE_NULL) {
+                    Row jk = { .ncols = 1, .cells = &d->new_row.cells[1] };
+                    ivm_keyset_add(&touched_tb_c1, &jk, tb, 1);
+                }
+            }
+        }
+
+        /* ---- Check 0: Diff Completeness across EVERY table in schema (rowid & WITHOUT ROWID!) ---- */
+        bool diff_complete = true;
+        for (int ti = 0; ti < sc.ntables && diff_complete; ti++) {
+            const TableDef *t = &sc.tables[ti];
+            sb_reset(&sql);
+            sb_printf(&sql, "SELECT * FROM %s", t->name);
+            QueryResult rp, rc;
+            run_db_conn_query(conn_prev, sql.data, &rp);
+            run_db_conn_query(conn_curr, sql.data, &rc);
+            /* Every row present in rp that is absent or modified in rc (and vice versa) MUST be in touched_pks[ti]! */
+            for (int side = 0; side < 2 && diff_complete; side++) {
+                const QueryResult *src = (side == 0) ? &rp : &rc;
+                const QueryResult *oth = (side == 0) ? &rc : &rp;
+                for (size_t i = 0; i < src->nrows && diff_complete; i++) {
+                    bool exact_in_oth = false;
+                    for (size_t j = 0; j < oth->nrows; j++) {
+                        if (rows_equal(&src->rows[i], &oth->rows[j], NULL)) {
+                            exact_in_oth = true;
+                            break;
+                        }
+                    }
+                    if (!exact_in_oth) {
+                        Row pk;
+                        ivm_extract_pk_row(t, &src->rows[i], &pk);
+                        bool in_diff = false;
+                        for (size_t k = 0; k < touched_pks[ti].count; k++) {
+                            if (ivm_pk_rows_equal(t, &touched_pks[ti].rows[k], &pk)) {
+                                in_diff = true;
+                                break;
+                            }
+                        }
+                        if (!in_diff) {
+                            StrBuf rmsg;
+                            sb_init(&rmsg);
+                            sb_printf(&rmsg, "missed %s %s pk=", t->name, side == 0 ? "prev" : "curr");
+                            format_row(&rmsg, &pk);
+                            sb_append(&rmsg, " row=");
+                            format_row(&rmsg, &src->rows[i]);
+                            fprintf(stderr, "  [IVM DIFF MISS] round=%d wave=%d %s (touched=%zu)\n",
+                                    round, wave, rmsg.data, touched_pks[ti].count);
+                            sb_free(&rmsg);
+                            diff_complete = false;
+                        }
+                        ivm_row_free(&pk);
+                    }
+                }
+            }
+            qr_free(&rp);
+            qr_free(&rc);
+        }
+        if (!diff_complete) {
+            QueryResult rbad = {0}, rok = {0};
+            rbad.rc = SQLITE_ERROR;
+            rbad.errmsg = xstrdup_safe("db_engine_diff_pins missed a changed row between pin_prev and pin_curr");
+            rok.rc = SQLITE_OK;
+            record_feature_result(stats, cfg, round, FAM_IVM_DELTA_MVCC,
+                                  "diff_completeness", "SELECT * FROM t*", ctx_buf.data,
+                                  &rbad, &rok, CMP_MVCC_ERR_SYS_OK, 0);
+            qr_free(&rbad);
+        }
+
+        /* ---- Incremental Update View 0: Single-table filter + projection ---- */
+        bool retract_ok[6] = { true, true, true, true, true, true };
+        for (size_t i = 0; i < touched_pks[0].count; i++) {
+            sb_reset(&sql);
+            sb_printf(&sql, "%s AND (", q_view[0].data);
+            ivm_emit_pk_where(&sql, ta, "a", &touched_pks[0].rows[i]);
+            sb_append_ch(&sql, ')');
+            QueryResult old_r, new_r;
+            run_db_conn_query(conn_prev, sql.data, &old_r);
+            run_db_conn_query(conn_curr, sql.data, &new_r);
+            if (!ivm_multiset_retract(&v_inc[0], &old_r)) retract_ok[0] = false;
+            ivm_multiset_insert(&v_inc[0], &new_r);
+            qr_free(&old_r);
+            qr_free(&new_r);
+        }
+
+        /* ---- Incremental Update View 1: 2-way equijoin (dual-root affected-pair dedup) ---- */
+        IvmKeySet affected_pairs;
+        memset(&affected_pairs, 0, sizeof(affected_pairs));
+        for (size_t i = 0; i < touched_pks[0].count; i++) {
+            sb_reset(&sql);
+            sb_append(&sql, "SELECT ");
+            ivm_emit_pk_select(&sql, ta, "a");
+            sb_append(&sql, ", ");
+            ivm_emit_pk_select(&sql, tb, "b");
+            sb_printf(&sql, " FROM %s AS a JOIN %s AS b ON a.c1 = b.c1 WHERE (", ta->name, tb->name);
+            ivm_emit_pk_where(&sql, ta, "a", &touched_pks[0].rows[i]);
+            sb_append_ch(&sql, ')');
+            for (int side = 0; side < 2; side++) {
+                QueryResult pr;
+                run_db_conn_query(side == 0 ? conn_prev : conn_curr, sql.data, &pr);
+                for (size_t k = 0; k < pr.nrows; k++) ivm_keyset_add(&affected_pairs, &pr.rows[k], NULL, -1);
+                qr_free(&pr);
+            }
+        }
+        for (size_t i = 0; i < touched_pks[1].count; i++) {
+            sb_reset(&sql);
+            sb_append(&sql, "SELECT ");
+            ivm_emit_pk_select(&sql, ta, "a");
+            sb_append(&sql, ", ");
+            ivm_emit_pk_select(&sql, tb, "b");
+            sb_printf(&sql, " FROM %s AS a JOIN %s AS b ON a.c1 = b.c1 WHERE (", ta->name, tb->name);
+            ivm_emit_pk_where(&sql, tb, "b", &touched_pks[1].rows[i]);
+            sb_append_ch(&sql, ')');
+            for (int side = 0; side < 2; side++) {
+                QueryResult pr;
+                run_db_conn_query(side == 0 ? conn_prev : conn_curr, sql.data, &pr);
+                for (size_t k = 0; k < pr.nrows; k++) ivm_keyset_add(&affected_pairs, &pr.rows[k], NULL, -1);
+                qr_free(&pr);
+            }
+        }
+        for (size_t i = 0; i < affected_pairs.count; i++) {
+            Row a_pk = { .ncols = ta->npk_cols, .cells = affected_pairs.rows[i].cells };
+            Row b_pk = { .ncols = tb->npk_cols, .cells = affected_pairs.rows[i].cells + ta->npk_cols };
+            sb_reset(&sql);
+            sb_printf(&sql, "%s AND (", q_view[1].data);
+            ivm_emit_pk_where(&sql, ta, "a", &a_pk);
+            sb_append(sql.data ? &sql : &sql, ") AND (");
+            ivm_emit_pk_where(&sql, tb, "b", &b_pk);
+            sb_append_ch(&sql, ')');
+            QueryResult old_r, new_r;
+            run_db_conn_query(conn_prev, sql.data, &old_r);
+            run_db_conn_query(conn_curr, sql.data, &new_r);
+            if (!ivm_multiset_retract(&v_inc[1], &old_r)) retract_ok[1] = false;
+            ivm_multiset_insert(&v_inc[1], &new_r);
+            qr_free(&old_r);
+            qr_free(&new_r);
+        }
+        ivm_keyset_free(&affected_pairs);
+
+        /* ---- Incremental Update View 2: Correlated EXISTS semi-join (dual-root reverse_pk) ---- */
+        IvmKeySet affected_semi;
+        memset(&affected_semi, 0, sizeof(affected_semi));
+        for (size_t i = 0; i < touched_pks[0].count; i++) {
+            ivm_keyset_add(&affected_semi, &touched_pks[0].rows[i], ta, -1);
+        }
+        for (size_t i = 0; i < touched_tb_c1.count; i++) {
+            sb_reset(&sql);
+            sb_append(&sql, "SELECT ");
+            ivm_emit_pk_select(&sql, ta, "a");
+            /* Respect SQLite cross-affinity equality (`b.c1 = a.c1` uses NUMERIC affinity when
+             * b.c1 is INTEGER/REAL/NUMERIC and a.c1 is TEXT, e.g. '2.0' == 2!). */
+            sb_printf(&sql, " FROM %s AS a WHERE (a.c1 = ", ta->name);
+            ivm_emit_cell_literal(&sql, &touched_tb_c1.rows[i].cells[0]);
+            if (tb->cols[1].type != COL_TEXT && ta->cols[1].type == COL_TEXT) {
+                sb_append(&sql, " OR CAST(a.c1 AS NUMERIC) = ");
+                ivm_emit_cell_literal(&sql, &touched_tb_c1.rows[i].cells[0]);
+            }
+            sb_append_ch(&sql, ')');
+            for (int side = 0; side < 2; side++) {
+                QueryResult rr;
+                run_db_conn_query(side == 0 ? conn_prev : conn_curr, sql.data, &rr);
+                for (size_t k = 0; k < rr.nrows; k++) ivm_keyset_add(&affected_semi, &rr.rows[k], ta, -1);
+                qr_free(&rr);
+            }
+        }
+        for (size_t i = 0; i < affected_semi.count; i++) {
+            sb_reset(&sql);
+            sb_printf(&sql, "%s AND (", q_view[2].data);
+            ivm_emit_pk_where(&sql, ta, "a", &affected_semi.rows[i]);
+            sb_append_ch(&sql, ')');
+            QueryResult old_r, new_r;
+            run_db_conn_query(conn_prev, sql.data, &old_r);
+            run_db_conn_query(conn_curr, sql.data, &new_r);
+            if (!ivm_multiset_retract(&v_inc[2], &old_r)) retract_ok[2] = false;
+            ivm_multiset_insert(&v_inc[2], &new_r);
+            qr_free(&old_r);
+            qr_free(&new_r);
+        }
+        ivm_keyset_free(&affected_semi);
+
+        /* ---- Incremental Update View 3: GROUP BY aggregates (keyed group delta) ---- */
+        for (size_t i = 0; i < touched_groups.count; i++) {
+            sb_reset(&sql);
+            sb_printf(&sql,
+                      "SELECT %s, COUNT(*), "
+                      "SUM(CASE WHEN TYPEOF(a.c1) = 'integer' AND a.c1 BETWEEN -1000000000 AND 1000000000 THEN a.c1 ELSE 0 END), "
+                      "MIN(a.id), MAX(a.id) "
+                      "FROM %s AS a WHERE (%s) AND (%s IS %s",
+                      g_expr, ta->name, pred_a.data, g_expr, g_nocase ? "LOWER(" : "");
+            ivm_emit_cell_literal(&sql, &touched_groups.rows[i].cells[0]);
+            if (g_nocase) sb_append_ch(&sql, ')');
+            sb_printf(&sql, ") GROUP BY %s", g_expr);
+            QueryResult old_r, new_r;
+            run_db_conn_query(conn_prev, sql.data, &old_r);
+            run_db_conn_query(conn_curr, sql.data, &new_r);
+            if (!ivm_multiset_retract(&v_inc[3], &old_r)) retract_ok[3] = false;
+            ivm_multiset_insert(&v_inc[3], &new_r);
+            qr_free(&old_r);
+            qr_free(&new_r);
+        }
+
+        /* ---- Incremental Update View 4: Global O(1) arithmetic aggregate ---- */
+        if (v_inc[4].nrows == 1 && v_inc[4].ncols == 2) {
+            int64_t d_cnt = 0, d_sum = 0;
+            for (size_t i = 0; i < touched_pks[0].count; i++) {
+                sb_reset(&sql);
+                sb_printf(&sql,
+                          "SELECT COUNT(*), COALESCE(SUM(CASE WHEN TYPEOF(a.c1) = 'integer' AND a.c1 BETWEEN -1000000000 AND 1000000000 THEN a.c1 ELSE 0 END), 0) "
+                          "FROM %s AS a WHERE (%s) AND (",
+                          ta->name, pred_a.data);
+                ivm_emit_pk_where(&sql, ta, "a", &touched_pks[0].rows[i]);
+                sb_append_ch(&sql, ')');
+                QueryResult old_r, new_r;
+                run_db_conn_query(conn_prev, sql.data, &old_r);
+                run_db_conn_query(conn_curr, sql.data, &new_r);
+                if (old_r.nrows == 1) {
+                    d_cnt -= old_r.rows[0].cells[0].i64;
+                    d_sum -= old_r.rows[0].cells[1].i64;
+                }
+                if (new_r.nrows == 1) {
+                    d_cnt += new_r.rows[0].cells[0].i64;
+                    d_sum += new_r.rows[0].cells[1].i64;
+                }
+                qr_free(&old_r);
+                qr_free(&new_r);
+            }
+            v_inc[4].rows[0].cells[0].i64 += d_cnt;
+            v_inc[4].rows[0].cells[1].i64 += d_sum;
+        }
+
+        /* ---- Incremental Update View 5: Yi et al. Top-K Cutoff + LIMIT 1 Keyset Refill ---- */
+        if (touched_pks[0].count > 0) {
+            /* Only use keyset cutoff/refill when c1 is numeric/integer-clean (mixed-type SQLite
+             * comparisons between INT/REAL/TEXT are still exercised cleanly via fallback if mixed). */
+            bool has_mixed_g = false;
+            bool pk_nocase = false;
+            for (int k = 0; k < ta->npk_cols; k++) {
+                if (ta->cols[ta->pk_col[k]].coll == COLL_NOCASE) pk_nocase = true;
+            }
+            for (size_t i = 0; i < v_inc[5].nrows; i++) {
+                int t = v_inc[5].rows[i].cells[ta->npk_cols].type;
+                if (t == SQLITE_FLOAT) has_mixed_g = true;
+            }
+            if (has_mixed_g || pk_nocase) {
+                qr_free(&v_inc[5]);
+                run_db_conn_query(conn_curr, q_view[5].data, &v_inc[5]);
+            } else {
+                const size_t K = 5;
+                bool had_full = (v_inc[5].nrows == K);
+                Row old_cutoff = {0};
+                if (had_full) ivm_row_copy(&old_cutoff, &v_inc[5].rows[K - 1]);
+
+                /* Probe ONLY touched PKs on conn_curr and update v_inc[5] in memory. */
+                for (size_t i = 0; i < touched_pks[0].count; i++) {
+                    /* Remove existing entry with this PK if present in window. */
+                    for (size_t j = 0; j < v_inc[5].nrows; j++) {
+                        Row wpk = { .ncols = ta->npk_cols, .cells = v_inc[5].rows[j].cells };
+                        if (ivm_pk_rows_equal(ta, &wpk, &touched_pks[0].rows[i])) {
+                            ivm_row_free(&v_inc[5].rows[j]);
+                            if (j + 1 < v_inc[5].nrows) v_inc[5].rows[j] = v_inc[5].rows[v_inc[5].nrows - 1];
+                            v_inc[5].nrows--;
+                            break;
+                        }
+                    }
+                    sb_reset(&sql);
+                    sb_append(&sql, "SELECT ");
+                    ivm_emit_pk_select(&sql, ta, "a");
+                    sb_printf(&sql, ", %s FROM %s AS a WHERE (%s) AND (", g_expr, ta->name, pred_a.data);
+                    ivm_emit_pk_where(&sql, ta, "a", &touched_pks[0].rows[i]);
+                    sb_append_ch(&sql, ')');
+                    QueryResult nr;
+                    run_db_conn_query(conn_curr, sql.data, &nr);
+                    if (nr.nrows == 1 && nr.rows[0].cells[ta->npk_cols].type == SQLITE_FLOAT) {
+                        has_mixed_g = true;
+                    }
+                    ivm_multiset_insert(&v_inc[5], &nr);
+                    qr_free(&nr);
+                }
+
+                if (has_mixed_g) {
+                    qr_free(&v_inc[5]);
+                    run_db_conn_query(conn_curr, q_view[5].data, &v_inc[5]);
+                } else {
+                    ivm_topk_sort(&v_inc[5], ta);
+                    if (!had_full) {
+                        while (v_inc[5].nrows > K) {
+                            ivm_row_free(&v_inc[5].rows[--v_inc[5].nrows]);
+                        }
+                    } else {
+                        /* Count guaranteed prefix rows <= old_cutoff */
+                        size_t gpref = 0;
+                        while (gpref < v_inc[5].nrows &&
+                               ivm_topk_row_cmp(&v_inc[5].rows[gpref], &old_cutoff, ta) <= 0) {
+                            gpref++;
+                        }
+                        if (gpref >= K) {
+                            while (v_inc[5].nrows > K) {
+                                ivm_row_free(&v_inc[5].rows[--v_inc[5].nrows]);
+                            }
+                        } else {
+                            /* Drop rows > old_cutoff (refill from conn_curr will pull exact winners > old_cutoff!) */
+                            while (v_inc[5].nrows > gpref) {
+                                ivm_row_free(&v_inc[5].rows[--v_inc[5].nrows]);
+                            }
+                            size_t deficit = K - gpref;
+                            Row cursor;
+                            ivm_row_copy(&cursor, &old_cutoff);
+                            for (size_t r = 0; r < deficit; r++) {
+                                sb_reset(&sql);
+                                sb_append(&sql, "SELECT ");
+                                ivm_emit_pk_select(&sql, ta, "a");
+                                sb_printf(&sql, ", %s FROM %s AS a WHERE (%s) AND ", g_expr, ta->name, pred_a.data);
+                                ivm_emit_topk_seek_after(&sql, ta, g_expr, &cursor);
+                                sb_printf(&sql, " ORDER BY %s DESC, ", g_expr);
+                                ivm_emit_pk_select(&sql, ta, "a");
+                                sb_append(&sql, " ASC LIMIT 1");
+                                QueryResult rr;
+                                run_db_conn_query(conn_curr, sql.data, &rr);
+                                if (rr.nrows == 0) {
+                                    qr_free(&rr);
+                                    break;
+                                }
+                                ivm_row_free(&cursor);
+                                ivm_row_copy(&cursor, &rr.rows[0]);
+                                ivm_multiset_insert(&v_inc[5], &rr);
+                                qr_free(&rr);
+                            }
+                            ivm_row_free(&cursor);
+                            ivm_topk_sort(&v_inc[5], ta);
+                            while (v_inc[5].nrows > K) {
+                                ivm_row_free(&v_inc[5].rows[--v_inc[5].nrows]);
+                            }
+                        }
+                    }
+                }
+                if (had_full) ivm_row_free(&old_cutoff);
+            }
+        }
+
+        /* ---- Oracle Check: V_inc[v] == fresh_query(conn_curr) == fresh_query(sys_db) ---- */
+        static const char *const vnames[6] = {
+            "ivm_filter_proj", "ivm_equijoin_2way", "ivm_exists_semijoin",
+            "ivm_group_by_agg", "ivm_global_o1_agg", "ivm_tier3_top_limit"
+        };
+        for (int v = 0; v < 6; v++) {
+            QueryResult fresh_mvcc, fresh_sys;
+            run_db_conn_query(conn_curr, q_view[v].data, &fresh_mvcc);
+            run_sys_query(sys, sys_db, q_view[v].data, &fresh_sys);
+
+            bool ordered = (v == 5);
+            size_t drow = 0;
+            CmpKind k1 = retract_ok[v]
+                ? compare_results(&v_inc[v], &fresh_mvcc, ordered, 0, &drow)
+                : CMP_ROW_COUNT;
+            CmpKind k2 = (k1 == CMP_MATCH)
+                ? compare_results(&v_inc[v], &fresh_sys, ordered, 0, &drow)
+                : k1;
+
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "%s/%s/w%d%s",
+                     vnames[v], backend_names[backend_kind], wave,
+                     retract_ok[v] ? "" : "(retract_miss)");
+            record_feature_result(stats, cfg, round, FAM_IVM_DELTA_MVCC,
+                                  lbl, q_view[v].data,
+                                  k2 == CMP_MATCH ? "" : ctx_buf.data,
+                                  &v_inc[v], k1 != CMP_MATCH ? &fresh_mvcc : &fresh_sys,
+                                  k2, drow);
+            qr_free(&fresh_mvcc);
+            qr_free(&fresh_sys);
+        }
+
+        for (int ti = 0; ti < sc.ntables; ti++) ivm_keyset_free(&touched_pks[ti]);
+        ivm_keyset_free(&touched_groups);
+        ivm_keyset_free(&touched_tb_c1);
+        ivm_collector_free(&col);
+        db_conn_close(conn_prev);
+        db_conn_close(conn_curr);
+        db_root_pin_release(pin_prev);
+        pin_prev = pin_curr;
+    }
+
+    for (int v = 0; v < 6; v++) qr_free(&v_inc[v]);
+    db_root_pin_release(pin_prev);
+
+cleanup:
+    sb_free(&sql);
+    sb_free(&pred_a);
+    sb_free(&pred_b);
+    sb_free(&ctx_buf);
+    for (int v = 0; v < 6; v++) sb_free(&q_view[v]);
+    db_conn_close(conn);
+    db_worker_destroy(wrk);
+    db_engine_close(eng);
+    sys->close(sys_db);
+    if (posix_path[0]) unlink_db_files(posix_path);
+}
+
+#include "fuzz_clients.h"
+
 static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
     printf("=== Mode 2: Differential SQLancer-Style Fuzzer (%d rounds x %d queries = %d queries, seed=0x%016" PRIx64 "%s) ===\n",
            cfg->diff_rounds, cfg->queries_per_round,
@@ -6701,6 +8022,16 @@ static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
 
         if (round < cfg->start_round) continue;
         if (cfg->dump_round >= 0 && round != cfg->dump_round) continue;
+        ring_round(round);
+
+        if (cfg->only_ivm) {
+            run_diff_ivm_delta_mvcc(&rng, sys, round, &stats, cfg);
+            continue;
+        }
+        if (cfg->only_clients) {
+            run_diff_clients(sys, round, &stats, cfg);
+            continue;
+        }
 
         sqlite3 *mvcc_db = NULL;
         sys_sqlite3 *sys_db = NULL;
@@ -6999,8 +8330,13 @@ static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
         run_diff_stream_cursor_vacuum(&rng, sys, round, &stats, cfg);
         run_diff_strict_and_expr_idx(&rng, sys, round, &stats, cfg);
         run_diff_without_rowid_generated(&rng, sys, round, &stats, cfg);
+        /* The daemon refuses ATTACH, and the other two call the library's own API. */
+        ring_bypass(true);
         run_diff_attach_multi_db_tx(&rng, sys, round, &stats, cfg);
         run_diff_obj_store_branch_parity(&rng, sys, round, &stats, cfg);
+        run_diff_ivm_delta_mvcc(&rng, sys, round, &stats, cfg);
+        ring_bypass(false);
+        run_diff_clients(sys, round, &stats, cfg);
     }
 
     sb_free(&sql);
@@ -7034,6 +8370,7 @@ static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
                FAMILY_NAMES[f], stats.family_total[f] - stats.family_fail[f],
                stats.family_total[f], stats.family_fail[f]);
     }
+    bool clients_ok = cl_print_summary();
     if (total_q_fail > 0 || total_f_fail > 0) {
         printf("  By mismatch kind:\n");
         for (int k = 1; k < CMP_COUNT; k++) {
@@ -7045,7 +8382,7 @@ static int run_diff_fuzzer(const Config *cfg, SysSqlite *sys) {
     printf("====================================================================\n");
     fflush(stdout);
 
-    return (total_q_fail > 0 || total_f_fail > 0 || total_dml_fail > 0) ? 1 : 0;
+    return (total_q_fail > 0 || total_f_fail > 0 || total_dml_fail > 0 || !clients_ok) ? 1 : 0;
 }
 
 /* =========================================================================
@@ -7060,6 +8397,8 @@ static void print_usage(const char *prog) {
            "  --queries-per-round <Q>   Mode 2 queries per round (default 80)\n"
            "  --only-parser             Run Mode 1 only\n"
            "  --only-diff               Run Mode 2 only\n"
+           "  --only-ivm                Run Delta-over-MVCC IVM differential oracle only\n"
+           "  --only-clients            Run several clients on one database only, checked by serial order\n"
            "  --object-store            Run Mode 2 main DB on mem:// object storage with cold reopen\n"
            "  --reference <path>        Compare SQL results with this SQLite library\n"
            "  --max-print <M>           Max detailed mismatches to print (default 25)\n"
@@ -7067,8 +8406,9 @@ static void print_usage(const char *prog) {
            "  --start-round <R>         Skip diff rounds < R (preserves PRNG)\n"
            "  --dump-round <R>          Run only round R and dump full SQL replay\n"
            "  --skip-cat <mask>         Bitmask of parser categories to skip\n"
-           "  --verbose                 Verbose parser trace\n",
-           prog);
+           "  --verbose                 Verbose parser trace\n"
+           "%s",
+           prog, RING_USAGE);
 }
 
 int main(int argc, char **argv) {
@@ -7083,6 +8423,7 @@ int main(int argc, char **argv) {
     cfg.max_print = 25;
     cfg.dump_round = -1;
     const char *reference = NULL;
+    RingOptions ring = { .kind = RING_LIBRARY };
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
@@ -7097,6 +8438,12 @@ int main(int argc, char **argv) {
             cfg.only_parser = true;
         } else if (strcmp(argv[i], "--only-diff") == 0) {
             cfg.only_diff = true;
+        } else if (strcmp(argv[i], "--only-ivm") == 0) {
+            cfg.only_diff = true;
+            cfg.only_ivm = true;
+        } else if (strcmp(argv[i], "--only-clients") == 0) {
+            cfg.only_diff = true;
+            cfg.only_clients = true;
         } else if (strcmp(argv[i], "--object-store") == 0) {
             cfg.object_store = true;
         } else if (strcmp(argv[i], "--reference") == 0 && i + 1 < argc) {
@@ -7113,6 +8460,8 @@ int main(int argc, char **argv) {
             cfg.skip_cat_mask = (uint32_t)strtoul(argv[++i], NULL, 0);
         } else if (strcmp(argv[i], "--verbose") == 0) {
             cfg.verbose = true;
+        } else if (ring_option(&ring, argc, argv, &i)) {
+            /* read */
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -7127,6 +8476,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Cannot specify both --only-parser and --only-diff\n");
         return 2;
     }
+    if (ring.kind != RING_LIBRARY && (!cfg.only_diff || cfg.object_store)) {
+        fprintf(stderr, "--ring needs --only-diff, and --ring-store s3 in place of --object-store\n");
+        return 2;
+    }
+    if (ring.kind == RING_LIBRARY && (ring.s3 || ring.kill_every)) {
+        fprintf(stderr, "--ring-store, --ring-raft and --ring-kill need --ring daemon or --ring client\n");
+        return 2;
+    }
+    ring.program = argv[0];
+    ring.seed = cfg.seed;
+    ring.max_print = cfg.max_print;
 
     printf("MVCC-Bedrock version: %s\n", sqlite3_libversion());
 
@@ -7146,7 +8506,9 @@ int main(int argc, char **argv) {
         run_parser_fuzzer(&cfg);
     }
     if (!cfg.only_parser) {
+        ring_start(&ring);
         rc = run_diff_fuzzer(&cfg, &sys);
+        if (ring_finish() > 0) rc = 1;
         sys_sqlite_unload(&sys);
     }
     return rc;

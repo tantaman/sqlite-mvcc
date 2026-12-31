@@ -2,24 +2,16 @@
 
 ;; SQLite file: URI options. The caller owns the terminated path and opens
 ;; it only after both the authority and all recognized options validate.
-(require (for-syntax racket/base) "sql-lexer-safe.rkt" "../common/bytes.rkt")
+(require bedrock/std/bytes-sugar "sql-lexer-safe.rkt" "../common/bytes.rkt" "../common/ext-syntax.rkt")
 (provide sql-file-uri!)
 
 ;; Literal comparisons expand to bounds-checked loads without building a
 ;; temporary Bytes value for every query parameter.
-(define-syntax (starts-with? stx)
-  (syntax-case stx ()
-    [(_ s n str)
-     (let* ([bs (string->bytes/utf-8 (syntax-e #'str))]
-            [checks (for/list ([b (in-bytes bs)] [i (in-naturals)])
-                      #`(= (slice-ref s #,(datum->syntax stx i)) #,(datum->syntax stx b)))])
-       #`(and (>= n #,(datum->syntax stx (bytes-length bs))) #,@checks))]))
+(define-syntax-rule (starts-with? s n str)
+  (lit-at? s n 0 str))
 
-(define-syntax (equals? stx)
-  (syntax-case stx ()
-    [(_ s n str)
-     (let ([len (bytes-length (string->bytes/utf-8 (syntax-e #'str)))])
-       #`(and (= n #,(datum->syntax stx len)) (starts-with? s n str)))]))
+(define-syntax-rule (equals? s n str)
+  (slice-eq-lit? s n str))
 
 (define-const OPEN_READONLY : i32 #x01)
 (define-const OPEN_READWRITE : i32 #x02)

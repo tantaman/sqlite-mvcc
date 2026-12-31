@@ -113,6 +113,55 @@ pub struct IxField {
     pub signed: bool,
 }
 
+/// Namespaced solver key for an `Ix::Var`, disjoint from [`ix_field_key`].
+pub fn ix_var_key(name: &str) -> String {
+    format!("v:{name}")
+}
+
+/// Injective solver key for an `Ix::Field`, disjoint from [`ix_var_key`] and unambiguous
+/// when roots or field names contain `_`.
+pub fn ix_field_key(f: &IxField) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("f:{}:{}", f.root.len(), f.root);
+    for seg in &f.fields {
+        let _ = write!(out, ":{}:{}", seg.len(), seg);
+    }
+    out
+}
+
+/// Human-readable display name for an `ix_var_key` / `ix_field_key` in solver counterexamples.
+pub fn display_ix_key(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("v:") {
+        return rest.to_string();
+    }
+    if let Some(mut rest) = key.strip_prefix("f:") {
+        let mut parts = Vec::new();
+        while !rest.is_empty() {
+            let Some((len_s, after)) = rest.split_once(':') else {
+                return key.to_string();
+            };
+            let Ok(len) = len_s.parse::<usize>() else {
+                return key.to_string();
+            };
+            if after.len() < len || !after.is_char_boundary(len) {
+                return key.to_string();
+            }
+            parts.push(&after[..len]);
+            rest = &after[len..];
+            if !rest.is_empty() {
+                let Some(next) = rest.strip_prefix(':') else {
+                    return key.to_string();
+                };
+                rest = next;
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join(".");
+        }
+    }
+    key.to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ix {
     Lit(i128, u32),
@@ -1123,6 +1172,14 @@ pub struct DTest {
     pub loc: Loc,
 }
 
+impl DTest {
+    /// What its obligations and its specialized body are filed under. A test may have the same
+    /// name as a function, which must not get the other's obligations.
+    pub fn unit_name(&self) -> String {
+        format!("define-test {}", self.name)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DActorOn {
     pub msg_name: String,
@@ -1342,6 +1399,128 @@ impl Expr {
     }
     pub fn ty_ref(&self) -> &Type {
         self.ty.as_ref().expect("elaborated expression must have type")
+    }
+
+    /// Calls `f` on each direct subexpression, in evaluation order. A callee, a handler or a
+    /// lambda counts as evaluated where it is written.
+    pub fn for_each_child<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
+        match &self.kind {
+            ExprKind::Var { .. }
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Unit
+            | ExprKind::CfnRef { .. }
+            | ExprKind::Assert(_)
+            | ExprKind::SizeOf(_)
+            | ExprKind::StaticRef { .. }
+            | ExprKind::TlsGet { .. } => {}
+            ExprKind::Begin(es)
+            | ExprKind::Call { args: es, .. }
+            | ExprKind::TailCall { args: es, .. }
+            | ExprKind::Prim { args: es, .. }
+            | ExprKind::StructMake { field_exprs: es, .. }
+            | ExprKind::ArrayMake(es)
+            | ExprKind::UnionMake { field_exprs: es, .. }
+            | ExprKind::ViewYield { args: es, .. }
+            | ExprKind::Recur { args: es, .. }
+            | ExprKind::Perform { args: es, .. }
+            | ExprKind::ActorSpawn { inits: es, .. } => es.iter().for_each(f),
+            ExprKind::StructMakeNamed { named_fields, .. } => {
+                named_fields.iter().for_each(|(_, e)| f(e))
+            }
+            ExprKind::RichMatch { target, arms, .. } => {
+                f(target);
+                for arm in arms {
+                    arm.guard.iter().for_each(&mut *f);
+                    f(&arm.body);
+                }
+            }
+            ExprKind::Return(a)
+            | ExprKind::Lambda { body: a, .. }
+            | ExprKind::Field { target: a, .. }
+            | ExprKind::ArrayRepeat { val: a, .. }
+            | ExprKind::Break { expr: a, .. }
+            | ExprKind::Unsafe(a)
+            | ExprKind::Try(a)
+            | ExprKind::TryOr { expr: a, .. }
+            | ExprKind::WithArena { body: a, .. }
+            | ExprKind::WithEpoch(a)
+            | ExprKind::TlsSet { val: a, .. } => f(a),
+            ExprKind::SetField { target: a, val: b, .. }
+            | ExprKind::ArrayRef { target: a, index: b }
+            | ExprKind::SliceRef { target: a, index: b }
+            | ExprKind::ViewJoin { view_body: a, cont_body: b, .. }
+            | ExprKind::ForIndex { bound: a, body: b, .. }
+            | ExprKind::DestructStruct { target: a, body: b, .. }
+            | ExprKind::Defer { cleanup: a, body: b } => {
+                f(a);
+                f(b);
+            }
+            ExprKind::If { cond: a, then_br: b, else_br: c }
+            | ExprKind::LetElse { target: a, body: b, else_br: c, .. }
+            | ExprKind::ArraySet { target: a, index: b, val: c }
+            | ExprKind::SliceSet { target: a, index: b, val: c } => {
+                f(a);
+                f(b);
+                f(c);
+            }
+            ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
+                bindings.iter().for_each(|b| f(&b.init));
+                f(body);
+            }
+            ExprKind::Dispatch { index: a, args, .. }
+            | ExprKind::ActorSend { actor: a, args, .. }
+            | ExprKind::ActorAsk { actor: a, args, .. } => {
+                f(a);
+                args.iter().for_each(f);
+            }
+            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
+                f(actor);
+                args.iter().for_each(&mut *f);
+                timeout.iter().for_each(|t| f(t));
+                f(fallback);
+            }
+            ExprKind::LetViewCall { args, body, .. } => {
+                args.iter().for_each(&mut *f);
+                f(body);
+            }
+            ExprKind::Match { target, arms, .. } => {
+                f(target);
+                arms.iter().for_each(|arm| f(&arm.body));
+            }
+            ExprKind::Switch { target, arms, default } => {
+                f(target);
+                arms.iter().for_each(|arm| f(&arm.body));
+                f(default);
+            }
+            ExprKind::Handle { body, clauses } => {
+                f(body);
+                clauses.iter().for_each(|cl| f(&cl.body));
+            }
+            ExprKind::LetView { view, body, .. } => {
+                match view {
+                    ViewExpr::Field(a, _)
+                    | ViewExpr::ArraySlice(a)
+                    | ViewExpr::BoxDeref(a)
+                    | ViewExpr::SharedDeref(a)
+                    | ViewExpr::InDeref(a)
+                    | ViewExpr::MaybeUninitDeref(a)
+                    | ViewExpr::Alias(a) => f(a),
+                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
+                    ViewExpr::SliceAt(a, b) | ViewExpr::SplitAt(a, b) => {
+                        f(a);
+                        f(b);
+                    }
+                    ViewExpr::SubSlice(a, b, c) => {
+                        f(a);
+                        f(b);
+                        f(c);
+                    }
+                }
+                f(body);
+            }
+        }
     }
 }
 

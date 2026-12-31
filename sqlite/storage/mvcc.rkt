@@ -97,6 +97,7 @@
          ;; DbRoot operations
          db-root-empty
          db-root-commit-seq
+         db-root-lineage
          db-root-table-count
          db-root-table-slot-bound
          db-root-sync-repl-schemas-for-epoch-bump!
@@ -296,6 +297,11 @@
          ;; Transaction lifecycle, O(1) read/write buffers, rollback & SSI validation
          tx-begin
          tx-begin-from-snapshot
+         tx-begin-pinned-ro
+         tx-table-dirty?
+         tx-index-dirty?
+         tx-get-table-overlay!
+         tx-get-idx-overlay!
          tx-shm-pin-ok?
          tx-is-stale?
          tx-write-count
@@ -5299,47 +5305,98 @@
             (vec-push! out pid)
             (cow-pager-collect-chain-pids! cp pid out))))))
 
-;; Build the new freelist in `alloc.kept-freelist` and choose the pages of its own chain,
-;; returned in chain order (empty when the freelist is empty). The new entries are:
-;;   - every page of the chains in `retired-pids` plus the old catalog and freelist chains,
-;;     retired at `new-txid` (meta `new-txid - 1` still references them);
-;;   - every `alloc.reusable` page this commit did not use, at retired-at 0.
-;; A retired pid already in the list (or listed twice) is taken once: only the retired pids go
-;; in the hash set, and the kept and unused-reusable lists are each scanned once. The two lists
-;; are disjoint parts of the old freelist, so they need no check against each other.
+;; Non-effectful helper: compute minimum `retired-at` over `entries[lo..hi)`.
+(define-fn (cow-fl-range-min [entries : (Ref (Vec CowFreedPage))] [lo : u64] [hi : u64]) -> u64
+  (if (>= lo hi)
+      0
+      (vec-with-slice #:types (CowFreedPage u64) entries
+        (lambda ([s : (Ref (Slice CowFreedPage n))] [n : u64])
+          (let ([end (if (<= hi n) hi n)])
+            (if (>= lo end)
+                0
+                (let ([first-ret (with-view ([e s -> (slice-at lo)]) (field e retired-at))])
+                  (loop ([i : u64 (+ lo 1)] [mn : u64 first-ret])
+                    #:invariant (<= i end)
+                    (if (< i end)
+                        (let ([r (with-view ([e s -> (slice-at i)]) (field e retired-at))])
+                          (recur (+ i 1) (if (< r mn) r mn)))
+                        mn)))))))))
+
+(define-fn (cow-fl-combine-min [blk-min : u64] [tail-pid : u64] [tail-min : u64]) -> u64
+  #:inline always
+  (if (< tail-pid 2)
+      blk-min
+      (if (< blk-min tail-min) blk-min tail-min)))
+
+(define-fn (cow-fl-spare-pid-at [spare : (Ref (Vec CowFreedPage))] [idx : u64]) -> u64
+  (if-let ([(Some e) (vec-get spare idx)]) (field e pid) 0))
+
+;; Where the next sealed block of `spare[0..rem)` starts: it takes `spare[result..rem)`, a full
+;; block if there are enough, and all of them otherwise, unless 120 can stay inline in the root.
+;; On its own so that its bound is not proved among the divisions of `cow-flush-freelist-v2!`.
+(define-fn (cow-fl-spare-block-lo [rem : u64] [room-s : u64]) -> u64
+  #:inline always
+  #:ensures (<= result rem)
+  (let ([bcap (COW_FREELIST_V2_BLOCK_CAP)])
+    (if (> rem bcap)
+        (- rem bcap)
+        (if (and (>= rem 244) (<= 120 room-s)) 120 0))))
+
+(define-fn (cow-fl-append-range! [dst : (Mut (Vec CowFreedPage))]
+                                 [src : (Ref (Vec CowFreedPage))]
+                                 [lo : u64]
+                                 [hi : u64]) -> Unit
+  (vec-with-slice #:types (CowFreedPage Unit) src
+    (lambda ([s : (Ref (Slice CowFreedPage n))] [n : u64])
+      (let* ([end (if (<= hi n) hi n)]
+             [st  (if (<= lo end) lo end)])
+        (loop ([i : u64 st]) #:invariant (<= i end)
+          (when (< i end)
+            (let ([pid (with-view ([e s -> (slice-at i)]) (field e pid))]
+                  [ret (with-view ([e s -> (slice-at i)]) (field e retired-at))])
+              (vec-push! dst (CowFreedPage pid ret)))
+            (recur (+ i 1))))))))
+
+;; Merge newly retired page chains (data + deferred + old catalog + consumed V2/legacy freelist
+;; pages) into `alloc.kept-freelist` (at `new-txid`) and drain remaining `alloc.reusable` into the
+;; returned `spare` vector (at `retired-at = 0`, preserving retirement order).
 ;;
-;; A chain can survive many delta commits. Never list its own pages as free:
-;; only the physical commit that replaces the chain can retire those pages.
-(define-fn (cow-merge-retired-freelist! [cp : (Ref CowPager)]
-                                        [alloc : (Mut CowPageAlloc)]
-                                        [retired-pids : (Ref (Vec u64))]
-                                        [deferred : (Ref (Vec u64))]
-                                        [old-cat-pid : u64]
-                                        [old-fl-pid : u64]
-                                        [new-txid : u64]) -> (Vec u64)
+;; Notice: untouched V2 `front`/`back` blocks stay live and are NOT in `alloc.fl-consumed`, so
+;; they are never scanned, retired, or rewritten while pinned!
+(define-fn (cow-merge-retired-v2! [cp : (Ref CowPager)]
+                                  [alloc : (Mut CowPageAlloc)]
+                                  [retired-pids : (Ref (Vec u64))]
+                                  [deferred : (Ref (Vec u64))]
+                                  [old-cat-pid : u64]
+                                  [new-txid : u64]) -> (Vec CowFreedPage)
   (let ([expanded (vec-new #:types (u64))]
-        [leftover (vec-new #:types (u64))]
+        [spare    (vec-new #:types (CowFreedPage))]
         [fresh    (hashmap-new #:types (u64 u64))])
     (cow-expand-retired-nodes! cp retired-pids expanded)
     (cow-expand-retired-nodes! cp deferred expanded)
     (cow-pager-collect-chain-pids! cp old-cat-pid expanded)
-    (cow-pager-collect-chain-pids! cp old-fl-pid expanded)
+    (let-view ([fc (field alloc fl-consumed)]
+               [(s n) (vec-slice fc)])
+      (for-index ([i n])
+        (vec-push! expanded (slice-ref s i))))
     (let ([rem-reuse (let-view ([rv (field alloc reusable)]) (vec-len rv))])
       (loop ([rem : u64 rem-reuse]) #:invariant (<= rem rem-reuse)
         (when (> rem 0)
           (let ([popped (let-view #:mut ([rv (field alloc reusable)]) (vec-pop! rv))])
             (match popped
               [(VecNone) (void)]
-              [(VecSome p) (vec-push! leftover p)]))
+              [(VecSome p)
+               (when (>= p 2)
+                 (vec-push! spare (CowFreedPage p 0)))]))
           (recur (- rem 1)))))
-    ;; Candidate set: the retired pids (>= 2).
+    ;; Candidate set: newly retired pids (>= 2).
     (let ([ne (vec-len expanded)])
       (loop ([i : u64 0]) #:invariant (<= i ne)
         (when (< i ne)
           (let ([p (vec-u64-get expanded i)])
             (when (>= p 2) (seen-u64-insert! fresh p)))
           (recur (+ i 1)))))
-    ;; Drop candidates already listed, as kept or as unused reusable pages.
+    ;; Drop candidates already listed in inline `kept-freelist` or `spare`.
     (when (> (vec-len expanded) 0)
       (let-view ([kf (field alloc kept-freelist)]
                  [(s n) (vec-slice kf)])
@@ -5347,50 +5404,184 @@
           (let ([p (with-view ([e s -> (slice-at i)]) (field e pid))])
             (when (seen-u64-contains? fresh p)
               (seen-u64-remove! fresh p)))))
-      (let ([nl (vec-len leftover)])
-        (loop ([i : u64 0]) #:invariant (<= i nl)
-          (when (< i nl)
-            (let ([p (vec-u64-get leftover i)])
-              (when (seen-u64-contains? fresh p)
-                (seen-u64-remove! fresh p)))
-            (recur (+ i 1))))))
+      (let-view ([(s n) (vec-slice spare)])
+        (for-index ([i n])
+          (let ([p (with-view ([e s -> (slice-at i)]) (field e pid))])
+            (when (seen-u64-contains? fresh p)
+              (seen-u64-remove! fresh p))))))
     (let-view #:mut ([kf (field alloc kept-freelist)])
       (cow-take-fresh! expanded fresh new-txid kf))
-    ;; Unused reusable pages, in their original order.
-    (let ([spare (vec-new #:types (CowFreedPage))])
-      (let ([nl (vec-len leftover)])
-        (loop ([i : u64 0]) #:invariant (<= i nl)
-          (when (< i nl)
-            (let ([p (vec-u64-get leftover i)])
-              (when (>= p 2) (vec-push! spare (CowFreedPage p 0))))
-            (recur (+ i 1)))))
-      (let* ([nk    (let-view ([kf (field alloc kept-freelist)]) (vec-len kf))]
-             [ns    (vec-len spare)]
-             [total (+ nk ns)]
-             [chain (vec-new #:types (u64))])
-        (when (> total 0)
-          ;; Each page fits 254 entries minus the four-byte count on
-          ;; page one. Reusing k spare pages removes k entries. The
-          ;; largest k <= 1 + floor((total - k) / 254) is ceil(total / 255).
-          (let* ([limit (if (= total 1) 0 (+ 1 (/ (- total 1) 255)))]
-                 [reuse (if (< ns limit) ns limit)]
-                 [npages (cow-frame-pages-needed (+ 4 (* (- total reuse) 16)))])
-            (loop ([k : u64 0]) #:invariant (<= k npages)
-              (when (< k npages)
-                (if (< k reuse)
-                    (let ([p (if-let ([(Some e) (vec-get spare k)]) (field e pid) 0)])
-                      (vec-push! chain p)
-                      (set-field! alloc recycled-count (+ (field alloc recycled-count) 1)))
-                    (vec-push! chain (cow-alloc-page! alloc)))
-                (recur (+ k 1))))
-            ;; The spare pages not used by the chain stay free (retired-at 0).
-            (let-view ([(s n) (vec-slice spare)])
-              (for-index ([i n])
-                (when (>= i reuse)
-                  (let ([p (with-view ([e s -> (slice-at i)]) (field e pid))])
-                    (let-view #:mut ([kf (field alloc kept-freelist)])
-                      (vec-push! kf (CowFreedPage p 0)))))))))
-        chain))))
+    spare))
+
+;; Flush the local-file freelist as a V2 chunked persistent queue:
+;;   - Seals excess `kept-freelist` entries into immutable 1-page V2 blocks (126..251 entries/page)
+;;     onto `front` (when empty, oldest-first) or `back` (newest-first).
+;;   - Seals excess `spare` pages into immutable 1-page V2 blocks (124..251 entries/page, each
+;;     taking 1 spare page for itself — zero file growth!) onto `front` (earliest-first).
+;;   - Writes 1 single V2 Root page (<= 250 inline entries) or returns 0 when completely empty.
+;; Steady-state & pinned-reader commits write O(1) pages (1 page/commit, 2 every ~42 commits).
+(define-fn (cow-flush-freelist-v2! [cp : (Ref CowPager)]
+                                   [alloc : (Mut CowPageAlloc)]
+                                   [retired-pids : (Ref (Vec u64))]
+                                   [deferred : (Ref (Vec u64))]
+                                   [old-cat-pid : u64]
+                                   [new-txid : u64]) -> u64
+  #:effects (PageDiskIO)
+  (let* ([spare (cow-merge-retired-v2! cp alloc retired-pids deferred old-cat-pid new-txid)]
+         [k-hi  (let-view ([kf (field alloc kept-freelist)]) (vec-len kf))]
+         [s-hi0 (vec-len spare)]
+         [bcap  (COW_FREELIST_V2_BLOCK_CAP)]
+         [rcap  (COW_FREELIST_V2_ROOT_CAP)]
+         [half  : u64 125]
+         [target-k : u64 (if (> s-hi0 half) half (- rcap s-hi0))])
+    ;; Track active ranges `kept[k-lo..k-hi)` and `spare[0..s-hi)` via mutable loop state.
+    ;; Phase 4A: Seal excess `kept` entries into dense V2 blocks.
+    (let* ([seal-k-end : u64
+            (if (<= k-hi target-k)
+                0
+                (let* ([nfull      (/ k-hi bcap)]
+                       [full-end   (* nfull bcap)]
+                       [after-full (- k-hi full-end)])
+                  (if (> after-full target-k) k-hi full-end)))]
+           [s-hi1 : u64
+            (if (= seal-k-end 0)
+                s-hi0
+                (if (and (< (field alloc fl-front-pid) 2)
+                         (< (field alloc fl-back-pid) 2))
+                    ;; Both chains empty: build `front` backwards so oldest block is at the head.
+                    (let* ([nfull    (/ seal-k-end bcap)]
+                           [full-end (* nfull bcap)]
+                           [s-cur0 : u64
+                            (if (> seal-k-end full-end)
+                                (let* ([blk-min (let-view ([kf (field alloc kept-freelist)])
+                                                  (cow-fl-range-min kf full-end seal-k-end))]
+                                       [np      (field alloc fl-front-pid)]
+                                       [nt      (field alloc fl-front-txid)]
+                                       [nm      (field alloc fl-front-min)]
+                                       [cmin    (cow-fl-combine-min blk-min np nm)]
+                                       [bbytes  (let-view ([kf (field alloc kept-freelist)])
+                                                  (cow-freelist-v2-encode-block-range
+                                                    np nt cmin nm kf full-end seal-k-end))]
+                                       [ns-next : u64 (if (> s-hi0 0) (- s-hi0 1) 0)]
+                                       [bpid : u64
+                                        (if (> s-hi0 0)
+                                            (begin
+                                              (set-field! alloc recycled-count (+ (field alloc recycled-count) 1))
+                                              (cow-fl-spare-pid-at spare ns-next))
+                                            (cow-alloc-page! alloc))])
+                                  (cow-pager-write-page-at! cp bpid (COW_PT_FREELIST) new-txid bbytes)
+                                  (set-field! alloc fl-front-pid bpid)
+                                  (set-field! alloc fl-front-txid new-txid)
+                                  (set-field! alloc fl-front-min cmin)
+                                  ns-next)
+                                s-hi0)])
+                      (loop ([cur-end : u64 full-end] [s-cur : u64 s-cur0])
+                        #:invariant (and (<= cur-end full-end) (<= s-cur s-hi0))
+                        (if (>= cur-end bcap)
+                            (let* ([lo      (- cur-end bcap)]
+                                   [blk-min (let-view ([kf (field alloc kept-freelist)])
+                                              (cow-fl-range-min kf lo cur-end))]
+                                   [np      (field alloc fl-front-pid)]
+                                   [nt      (field alloc fl-front-txid)]
+                                   [nm      (field alloc fl-front-min)]
+                                   [cmin    (cow-fl-combine-min blk-min np nm)]
+                                   [bbytes  (let-view ([kf (field alloc kept-freelist)])
+                                              (cow-freelist-v2-encode-block-range
+                                                np nt cmin nm kf lo cur-end))]
+                                   [ns-next : u64 (if (> s-cur 0) (- s-cur 1) 0)]
+                                   [bpid : u64
+                                    (if (> s-cur 0)
+                                        (begin
+                                          (set-field! alloc recycled-count (+ (field alloc recycled-count) 1))
+                                          (cow-fl-spare-pid-at spare ns-next))
+                                        (cow-alloc-page! alloc))])
+                              (cow-pager-write-page-at! cp bpid (COW_PT_FREELIST) new-txid bbytes)
+                              (set-field! alloc fl-front-pid bpid)
+                              (set-field! alloc fl-front-txid new-txid)
+                              (set-field! alloc fl-front-min cmin)
+                              (recur lo ns-next))
+                            s-cur)))
+                    ;; Existing chain present: prepend blocks forwards onto `back` (newest-first).
+                    (loop ([pos : u64 0] [s-cur : u64 s-hi0])
+                      #:invariant (and (<= pos seal-k-end) (<= s-cur s-hi0))
+                      (if (< pos seal-k-end)
+                          (let* ([rem     (- seal-k-end pos)]
+                                 [step    (if (<= rem bcap) rem bcap)]
+                                 [hi      (+ pos step)]
+                                 [blk-min (let-view ([kf (field alloc kept-freelist)])
+                                            (cow-fl-range-min kf pos hi))]
+                                 [np      (field alloc fl-back-pid)]
+                                 [nt      (field alloc fl-back-txid)]
+                                 [nm      (field alloc fl-back-min)]
+                                 [cmin    (cow-fl-combine-min blk-min np nm)]
+                                 [bbytes  (let-view ([kf (field alloc kept-freelist)])
+                                            (cow-freelist-v2-encode-block-range
+                                              np nt cmin nm kf pos hi))]
+                                 [ns-next : u64 (if (> s-cur 0) (- s-cur 1) 0)]
+                                 [bpid : u64
+                                  (if (> s-cur 0)
+                                      (begin
+                                        (set-field! alloc recycled-count (+ (field alloc recycled-count) 1))
+                                        (cow-fl-spare-pid-at spare ns-next))
+                                      (cow-alloc-page! alloc))])
+                            (cow-pager-write-page-at! cp bpid (COW_PT_FREELIST) new-txid bbytes)
+                            (set-field! alloc fl-back-pid bpid)
+                            (set-field! alloc fl-back-txid new-txid)
+                            (set-field! alloc fl-back-min cmin)
+                            (recur hi ns-next))
+                          s-cur))))]
+           [k-lo   seal-k-end]
+           [rem-k  (- k-hi k-lo)]
+           [room-s (if (<= rem-k rcap) (- rcap rem-k) 0)]
+           ;; Phase 4B: Seal excess `spare` pages backwards onto `front` (earliest stays inline/head).
+           ;; Each sealed spare block consumes 1 spare page for itself (zero file growth) and holds
+           ;; 124..251 spare entries.
+           [s-hi2 : u64
+            (loop ([s-cur : u64 s-hi1]) #:invariant (<= s-cur s-hi1)
+              (if (and (> s-cur room-s) (> s-cur 1))
+                  (let* ([rem     (- s-cur 1)]
+                         [bpid    (cow-fl-spare-pid-at spare rem)]
+                         [lo      (cow-fl-spare-block-lo rem room-s)]
+                         [np      (field alloc fl-front-pid)]
+                         [nt      (field alloc fl-front-txid)]
+                         [nm      (field alloc fl-front-min)]
+                         [bbytes  (cow-freelist-v2-encode-block-range
+                                    np nt 0 nm spare lo rem)])
+                    (set-field! alloc recycled-count (+ (field alloc recycled-count) 1))
+                    (cow-pager-write-page-at! cp bpid (COW_PT_FREELIST) new-txid bbytes)
+                    (set-field! alloc fl-front-pid bpid)
+                    (set-field! alloc fl-front-txid new-txid)
+                    (set-field! alloc fl-front-min 0)
+                    (recur lo))
+                  s-cur))]
+           [has-chains (or (>= (field alloc fl-front-pid) 2)
+                           (>= (field alloc fl-back-pid) 2))])
+      ;; Phase 4C: Write 1-page V2 Root (or 0 when completely empty).
+      (if (and (= rem-k 0) (= s-hi2 0) (not has-chains))
+          0
+          (let* ([use-spare? (and (> s-hi2 0)
+                                  (or has-chains (> rem-k 0) (> s-hi2 1)))]
+                 [s-final    (if use-spare? (- s-hi2 1) s-hi2)]
+                 [root-pid : u64
+                  (if use-spare?
+                      (begin
+                        (set-field! alloc recycled-count (+ (field alloc recycled-count) 1))
+                        (cow-fl-spare-pid-at spare s-final))
+                      (cow-alloc-page! alloc))]
+                 [root-entries (vec-with-cap #:types (CowFreedPage) (+ s-final rem-k))])
+            (cow-fl-append-range! root-entries spare 0 s-final)
+            (let-view ([kf (field alloc kept-freelist)])
+              (cow-fl-append-range! root-entries kf k-lo k-hi))
+            (let ([root-bytes (cow-freelist-v2-encode-root
+                                (field alloc fl-front-pid)
+                                (field alloc fl-front-txid)
+                                (field alloc fl-front-min)
+                                (field alloc fl-back-pid)
+                                (field alloc fl-back-txid)
+                                (field alloc fl-back-min)
+                                root-entries)])
+              (cow-pager-write-page-at! cp root-pid (COW_PT_FREELIST) new-txid root-bytes)
+              root-pid))))))
 
 ;; Load the object-store segment directory stored in `COW_PT_FREELIST`.
 ;; Entries use `CowFreedPage(pid = seg_id, retired-at = 0 for active | compact_txid for retired)`.
@@ -6042,7 +6233,6 @@
          [cur-txid    (cow-pager-txid cp)]
          [prev-txid   (cow-pager-prev-txid cp)]
          [old-cat-pid (cow-pager-catalog-pid cp)]
-         [old-fl-pid  (cow-pager-freelist-pid cp)]
          [alloc       (cow-alloc-begin cp cur-txid prev-txid)]
          [cat-tables  (vec-new #:types (CowCatalogTable))]
          [cat-indexes (vec-new #:types (CowCatalogIndex))])
@@ -6064,20 +6254,13 @@
            [new-cat-pid (handle
                           (cow-pager-write-chain! cp alloc (COW_PT_CATALOG) new-txid cat-bytes)
                           [(PageDiskIO) (perform DiskIO)])])
-      ;; 4. Expand retired chains (data + old catalog + old freelist), deduplicate, drain the
-      ;;    unused `alloc.reusable`, and pick the new freelist chain's pages (see the helper).
-      (let* ([fl-chain   (let-view ([pids (field new-root deferred)])
-                           (cow-merge-retired-freelist! cp alloc retired-pids pids old-cat-pid old-fl-pid new-txid))]
-      ;; 5. Write freelist chain (skip writing a page if freelist is empty)
-             [fl-len     (let-view ([kf (field alloc kept-freelist)]) (vec-len kf))]
-             [new-fl-pid : u64
-              (if (= fl-len 0)
-                  0
-                  (let ([fl-bytes (let-view ([kf (field alloc kept-freelist)])
-                                    (cow-freelist-encode kf))])
-                    (handle
-                      (cow-pager-write-chain-at! cp fl-chain (COW_PT_FREELIST) new-txid fl-bytes)
-                      [(PageDiskIO) (perform DiskIO)])))]
+      ;; 4-5. Merge retired chains + consumed freelist pages and write V2 chunked freelist
+      ;;      (O(1) pages per commit even under long-lived pinned readers!).
+      (let* ([new-fl-pid : u64
+              (handle
+                (let-view ([pids (field new-root deferred)])
+                  (cow-flush-freelist-v2! cp alloc retired-pids pids old-cat-pid new-txid))
+                [(PageDiskIO) (perform DiskIO)])]
              [new-fl-txid : u64 (if (>= new-fl-pid 2) new-txid 0)]
              [next-pid    (field alloc next-pid)]
              [recycled    (field alloc recycled-count)]
@@ -8937,6 +9120,44 @@
                                    [snap : (Shared DbRoot)]
                                    [read-only : bool]) -> TxState
   (tx-begin-from-snapshot-cow tx-id snap read-only (cow-vec-empty) 0 -1))
+
+;; Open an independent read-only transaction pinned to an already-captured `(Shared DbRoot)`.
+;; Acquires its own `.shm` / `obj-readers` pin so it stays GC/VACUUM safe even if the source pin drops.
+(define-fn (tx-begin-pinned-ro [eng : (Ref DbEngine)]
+                               [snap : (Shared DbRoot)]) -> TxState
+  (if (not (db-engine-is-cow? eng))
+      (tx-begin-from-snapshot 0 snap #t)
+      (let ([shm (db-engine-cow-shm eng)]
+            [cp-clone (let-view ([cv (field eng cow-pager)]) (cow-vec-clone cv))])
+        (if (or (= shm 0) (db-engine-local-branch-active? eng))
+            (let ([obj-pin
+                   (match (let-view ([cv (field eng cow-pager)]) (cow-vec-opt cv))
+                     [(NoCowPager) (NoCowPager)]
+                     [(SomeCowPager cp-sh)
+                      (if (let-view ([cp (shared-deref cp-sh)]) (cow-pager-is-object? cp))
+                          (begin
+                            (let-view ([cp (shared-deref cp-sh)])
+                              (cow-pager-obj-pin-reader! cp))
+                            (SomeCowPager cp-sh))
+                          (NoCowPager))])])
+              (tx-begin-from-snapshot-cow-obj 0 snap #t cp-clone 0 -1 obj-pin))
+            (let* ([sver (db-root-commit-seq snap)]
+                   [tok  (sqlite_shm_fast_pin shm sver)])
+              (tx-begin-from-snapshot-cow 0 snap #t cp-clone shm tok))))))
+
+(define-fn (tx-table-dirty? [tx : (Ref TxState)] [table-id : u32]) -> bool
+  (or (let-view ([dt (field tx dirty-tables)])
+        (hashmap-contains? dt table-id
+          (lambda ([k : (Ref u32)]) (hash-u32 k))
+          (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))))
+      (field (tx-get-table-trunc tx table-id) truncated)))
+
+(define-fn (tx-index-dirty? [tx : (Ref TxState)] [index-id : u32]) -> bool
+  (or (let-view ([di (field tx dirty-indexes)])
+        (hashmap-contains? di index-id
+          (lambda ([k : (Ref u32)]) (hash-u32 k))
+          (lambda ([a : (Ref u32)] [b : (Ref u32)]) (eq-u32 a b))))
+      (field (tx-get-index-trunc tx index-id) truncated)))
 
 ;; `tx.ddl-base-snap` is the snapshot that rolling back staged DDL restores. The
 ;; first staged DDL op clones it from `tx.snapshot`, which only DDL replaces, so

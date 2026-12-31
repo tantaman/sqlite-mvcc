@@ -82,7 +82,22 @@ impl Sha256 {
         out
     }
 
+    #[inline]
     fn compress(&mut self, block: &[u8; 64]) {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            if std::arch::is_aarch64_feature_detected!("sha2") {
+                // SAFETY: runtime feature check confirmed ARMv8 SHA2 support.
+                unsafe {
+                    compress_aarch64(&mut self.state, block);
+                }
+                return;
+            }
+        }
+        self.compress_scalar(block);
+    }
+
+    fn compress_scalar(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -151,4 +166,126 @@ pub fn to_hex(bytes: &[u8]) -> String {
         s.push(HEX[(b & 0xf) as usize] as char);
     }
     s
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "sha2")]
+unsafe fn compress_aarch64(state: &mut [u32; 8], block: &[u8; 64]) {
+    use std::arch::aarch64::*;
+
+    let mut abcd = vld1q_u32(state.as_ptr());
+    let mut efgh = vld1q_u32(state.as_ptr().add(4));
+    let init_abcd = abcd;
+    let init_efgh = efgh;
+
+    let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
+    let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
+    let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
+    let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+
+    macro_rules! round4 {
+        ($msg:expr, $koff:expr) => {{
+            let t = vaddq_u32($msg, vld1q_u32(K.as_ptr().add($koff)));
+            let old = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, t);
+            efgh = vsha256h2q_u32(efgh, old, t);
+        }};
+    }
+    macro_rules! schedule4 {
+        ($w0:ident, $w1:ident, $w2:ident, $w3:ident) => {{
+            $w0 = vsha256su1q_u32(vsha256su0q_u32($w0, $w1), $w2, $w3);
+        }};
+    }
+
+    round4!(m0, 0);
+    schedule4!(m0, m1, m2, m3);
+    round4!(m1, 4);
+    schedule4!(m1, m2, m3, m0);
+    round4!(m2, 8);
+    schedule4!(m2, m3, m0, m1);
+    round4!(m3, 12);
+    schedule4!(m3, m0, m1, m2);
+
+    round4!(m0, 16);
+    schedule4!(m0, m1, m2, m3);
+    round4!(m1, 20);
+    schedule4!(m1, m2, m3, m0);
+    round4!(m2, 24);
+    schedule4!(m2, m3, m0, m1);
+    round4!(m3, 28);
+    schedule4!(m3, m0, m1, m2);
+
+    round4!(m0, 32);
+    schedule4!(m0, m1, m2, m3);
+    round4!(m1, 36);
+    schedule4!(m1, m2, m3, m0);
+    round4!(m2, 40);
+    schedule4!(m2, m3, m0, m1);
+    round4!(m3, 44);
+    schedule4!(m3, m0, m1, m2);
+
+    round4!(m0, 48);
+    round4!(m1, 52);
+    round4!(m2, 56);
+    round4!(m3, 60);
+
+    abcd = vaddq_u32(abcd, init_abcd);
+    efgh = vaddq_u32(efgh, init_efgh);
+    vst1q_u32(state.as_mut_ptr(), abcd);
+    vst1q_u32(state.as_mut_ptr().add(4), efgh);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_and_scalar() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Compare hardware path directly against scalar on varied block counts.
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129, 513] {
+            let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37).wrapping_add(13)) as u8).collect();
+            let got = sha256_bytes(&data);
+            let mut h = Sha256::new();
+            let mut rest = data.as_slice();
+            h.total_bits = (data.len() as u64) * 8;
+            while rest.len() >= 64 {
+                let mut block = [0u8; 64];
+                block.copy_from_slice(&rest[..64]);
+                h.compress_scalar(&block);
+                rest = &rest[64..];
+            }
+            h.buf[..rest.len()].copy_from_slice(rest);
+            h.buf_len = rest.len();
+            let total_bits = h.total_bits;
+            h.buf[h.buf_len] = 0x80;
+            h.buf_len += 1;
+            if h.buf_len > 56 {
+                h.buf[h.buf_len..64].fill(0);
+                let block = h.buf;
+                h.compress_scalar(&block);
+                h.buf_len = 0;
+            }
+            h.buf[h.buf_len..56].fill(0);
+            h.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+            let block = h.buf;
+            h.compress_scalar(&block);
+            let mut expected = [0u8; 32];
+            for (i, &w) in h.state.iter().enumerate() {
+                expected[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+            assert_eq!(got, expected, "mismatch at len={len}");
+        }
+    }
 }

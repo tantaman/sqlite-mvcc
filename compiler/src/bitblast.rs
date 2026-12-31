@@ -58,14 +58,18 @@ fn search(
 /// The first model found is arbitrary. Retry with one variable after another held below a
 /// small bound, keeping each bound that still leaves a counterexample, so people can read it.
 fn small_counterexample(facts: &[Ip], goal: &Ip, first: Blaster) -> Result<String, String> {
-    let names = first.var_order.clone();
+    let entries = first.var_order.clone();
     let mut best = first;
     let mut bounds: Vec<Ip> = Vec::new();
-    if names.len() <= 16 {
-        for (name, w) in names {
+    if entries.len() <= 16 {
+        for ((_, w), _, atom) in entries {
             for bound in [1, 2, 16, 256, 65_536] {
-                let var = Ix::Var(name.clone(), w, false);
-                bounds.push(Ip::Cmp(IxCmpOp::Lt, var, Ix::Lit(bound, 32.max(w)), false));
+                bounds.push(Ip::Cmp(
+                    IxCmpOp::Lt,
+                    atom.clone(),
+                    Ix::Lit(bound, 32.max(w)),
+                    false,
+                ));
                 let (b, satisfiable) = search(facts, &bounds, goal, MIN_CONFLICTS)?;
                 if satisfiable == Some(true) {
                     best = b;
@@ -85,7 +89,8 @@ fn small_counterexample(facts: &[Ip], goal: &Ip, first: Blaster) -> Result<Strin
 struct Blaster {
     sat: Sat,
     vars: HashMap<(String, u32), Vec<Lit>>,
-    var_order: Vec<(String, u32)>,
+    /// `((injective_key, width), display_name, original_ix_atom)` in encounter order.
+    var_order: Vec<((String, u32), String, Ix)>,
     and_gates: HashMap<(Lit, Lit), Lit>,
     xor_gates: HashMap<(Lit, Lit), Lit>,
 }
@@ -245,13 +250,13 @@ impl Blaster {
         bits
     }
 
-    fn variable(&mut self, name: String, width: u32) -> Vec<Lit> {
+    fn variable(&mut self, name: String, display: String, atom: Ix, width: u32) -> Vec<Lit> {
         let key = (name, width);
         if let Some(bits) = self.vars.get(&key) {
             return bits.clone();
         }
         let bits: Vec<Lit> = (0..width).map(|_| self.sat.new_var()).collect();
-        self.var_order.push(key.clone());
+        self.var_order.push((key.clone(), display, atom));
         self.vars.insert(key, bits.clone());
         bits
     }
@@ -262,10 +267,18 @@ impl Blaster {
             Ix::Lit(v, _) => {
                 return Ok((0..target_w).map(|i| constant((v >> i.min(127)) & 1 == 1)).collect())
             }
-            Ix::Var(name, w, _) => self.variable(name.clone(), *w),
-            Ix::Field(f) => {
-                self.variable(format!("__fld_{}_{}", f.root, f.fields.join("_")), f.width)
-            }
+            Ix::Var(name, w, _) => self.variable(
+                crate::kernel::ast::ix_var_key(name),
+                name.clone(),
+                Ix::Var(name.clone(), *w, false),
+                *w,
+            ),
+            Ix::Field(f) => self.variable(
+                crate::kernel::ast::ix_field_key(f),
+                format!("{}.{}", f.root, f.fields.join(".")),
+                Ix::Field(f.clone()),
+                f.width,
+            ),
             Ix::BinOp(op, l, r, w) => {
                 let a = self.term(l, *w, signed_hint)?;
                 let b = self.term(r, *w, signed_hint)?;
@@ -352,13 +365,13 @@ impl Blaster {
 
     /// The counterexample as `name = value, ...`, in the form the Z3 backend reports.
     fn model(&self) -> String {
-        let show = |key: &(String, u32)| {
+        let show = |(key, display, _): &((String, u32), String, Ix)| {
             let value = self.vars[key]
                 .iter()
                 .enumerate()
                 .filter(|(_, &l)| self.sat.value(l) == Some(true))
                 .fold(0u128, |acc, (i, _)| acc | (1u128 << i));
-            format!("{} = {}", key.0, value)
+            format!("{} = {}", display, value)
         };
         self.var_order.iter().map(show).collect::<Vec<_>>().join(", ")
     }
@@ -709,8 +722,8 @@ mod tests {
             b.prop(p).unwrap();
         }
         let mut out: HashMap<String, Vec<u32>> = HashMap::new();
-        for (name, w) in b.var_order {
-            out.entry(name).or_default().push(w);
+        for ((_, w), display, _) in b.var_order {
+            out.entry(display).or_default().push(w);
         }
         out
     }

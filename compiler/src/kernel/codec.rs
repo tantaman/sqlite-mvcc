@@ -3,13 +3,17 @@
 //! The format has no version of its own: every file that uses it is keyed by a hash of the
 //! compiler's sources (`COMPILER_ID`), so only the compiler that wrote a file reads it.
 
-use std::collections::{HashMap, HashSet};
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
+use std::path::Path;
 use std::sync::Arc;
 
+use crate::cache::write_file_atomic;
 use crate::kernel::ast::*;
 use crate::kernel::name::Name;
 use crate::kernel::parse::ImportedSymbols;
+use crate::parallel::in_parallel;
 use crate::macros::{DefRef, MacroDef, MacroRule, Pattern, Template, TmplItem};
 use crate::sexpr::Loc;
 
@@ -17,6 +21,7 @@ use crate::sexpr::Loc;
 pub struct Writer {
     pub out: Vec<u8>,
     strings: HashMap<String, u64>,
+    shared: HashMap<*const (), u64>,
     for_hash: bool,
     /// Every qualified reference written so far.
     pub refs: Vec<KRef>,
@@ -27,10 +32,6 @@ impl Writer {
     /// it writes cannot be read back.
     pub fn for_hash() -> Self {
         Self { for_hash: true, ..Self::default() }
-    }
-
-    pub fn is_for_hash(&self) -> bool {
-        self.for_hash
     }
 
     pub fn uint(&mut self, mut v: u64) {
@@ -52,17 +53,30 @@ impl Writer {
         self.uint(s.len() as u64);
         self.out.extend_from_slice(s.as_bytes());
     }
+
+    /// A value that several parts of what is written share: written out once, where it first
+    /// occurs. All of them must stay alive until writing ends.
+    pub fn shared<T: Codec>(&mut self, v: &Arc<T>) {
+        let new = self.shared.len() as u64;
+        let id = *self.shared.entry(Arc::as_ptr(v).cast()).or_insert(new);
+        self.uint(id);
+        if id == new {
+            (**v).put(self);
+        }
+    }
 }
 
 /// Reads what a `Writer` wrote. Every read returns None on malformed input.
 pub struct Reader<'a> {
     bytes: &'a [u8],
+    /// None while one is being read.
+    shared: Vec<Option<Arc<dyn Any + Send + Sync>>>,
     strings: Vec<(&'a str, Option<Name>, Option<Arc<str>>)>,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, strings: Vec::new() }
+        Self { bytes, shared: Vec::new(), strings: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -88,9 +102,9 @@ impl<'a> Reader<'a> {
     }
 
     fn string(&mut self) -> Option<&mut (&'a str, Option<Name>, Option<Arc<str>>)> {
-        let i = self.uint()? as usize;
+        let i = usize::try_from(self.uint()?).ok()?;
         if i == self.strings.len() {
-            let len = self.uint()? as usize;
+            let len = usize::try_from(self.uint()?).ok()?;
             let s = std::str::from_utf8(self.take(len)?).ok()?;
             self.strings.push((s, None, None));
         }
@@ -100,6 +114,51 @@ impl<'a> Reader<'a> {
     pub fn str(&mut self) -> Option<&'a str> {
         self.string().map(|s| s.0)
     }
+
+    pub fn shared<T: Codec + Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
+        let i = usize::try_from(self.uint()?).ok()?;
+        if i == self.shared.len() {
+            self.shared.push(None);
+            self.shared[i] = Some(Arc::new(T::get(self)?));
+        }
+        self.shared.get(i)?.clone()?.downcast().ok()
+    }
+}
+
+pub fn encode(v: &impl Codec) -> Vec<u8> {
+    let mut w = Writer::default();
+    v.put(&mut w);
+    w.out
+}
+
+/// Write a value with a checksum in front.
+pub fn write_file<T: Codec>(file: &Path, value: &T) {
+    let mut w = Writer::default();
+    w.out = vec![0; 8];
+    value.put(&mut w);
+    let sum = checksum(&w.out[8..]);
+    w.out[..8].copy_from_slice(&sum);
+    write_file_atomic(file, &w.out);
+}
+
+/// None if the file is missing or damaged.
+pub fn read_file<T: Codec>(file: &Path) -> Option<T> {
+    let bytes = std::fs::read(file).ok()?;
+    let (sum, bytes) = bytes.split_at_checked(8)?;
+    if *sum != checksum(bytes) {
+        return None;
+    }
+    let mut r = Reader::new(bytes);
+    let val = T::get(&mut r)?;
+    r.is_empty().then_some(val)
+}
+
+/// Against accidents, such as a file that a crash left half written.
+fn checksum(bytes: &[u8]) -> [u8; 8] {
+    let mix = |sum: u64, word: u64| (sum ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    let (words, rest) = bytes.as_chunks::<8>();
+    let sum = words.iter().fold(!(bytes.len() as u64), |sum, word| mix(sum, u64::from_le_bytes(*word)));
+    rest.iter().fold(sum, |sum, byte| mix(sum, u64::from(*byte))).to_le_bytes()
 }
 
 pub trait Codec: Sized {
@@ -241,6 +300,27 @@ impl<T: Codec> Codec for Box<T> {
     }
 }
 
+impl<T: Codec + Send + Sync + 'static> Codec for Arc<T> {
+    fn put(&self, w: &mut Writer) {
+        w.shared(self);
+    }
+    fn get(r: &mut Reader) -> Option<Self> {
+        r.shared()
+    }
+}
+
+/// Something already encoded.
+impl Codec for Arc<[u8]> {
+    fn put(&self, w: &mut Writer) {
+        self.len().put(w);
+        w.out.extend_from_slice(self);
+    }
+    fn get(r: &mut Reader) -> Option<Self> {
+        let len = usize::get(r)?;
+        r.take(len).map(Arc::from)
+    }
+}
+
 impl<T: Codec> Codec for Vec<T> {
     fn put(&self, w: &mut Writer) {
         self.len().put(w);
@@ -250,8 +330,9 @@ impl<T: Codec> Codec for Vec<T> {
     }
     fn get(r: &mut Reader) -> Option<Self> {
         let len = usize::get(r)?;
-        // Even a corrupt length cannot reserve more than the input could fill.
-        let mut out = Vec::with_capacity(len.min(r.bytes.len()));
+        // Cap initial reservation so a corrupt length cannot trigger OOM on large element types.
+        let max_elems = r.bytes.len() / std::mem::size_of::<T>().max(1);
+        let mut out = Vec::with_capacity(len.min(max_elems).min(65_536));
         for _ in 0..len {
             out.push(T::get(r)?);
         }
@@ -284,12 +365,69 @@ impl<T: Codec + Ord + Hash> Codec for HashSet<T> {
     }
 }
 
-impl<V: Codec> Codec for HashMap<String, V> {
+impl<K: Codec + Ord + Hash, V: Codec> Codec for HashMap<K, V> {
     fn put(&self, w: &mut Writer) {
-        let mut items: Vec<(&String, &V)> = self.iter().collect();
+        let mut items: Vec<(&K, &V)> = self.iter().collect();
         items.sort_by_key(|(k, _)| *k);
         items.len().put(w);
         for (k, v) in items {
+            k.put(w);
+            v.put(w);
+        }
+    }
+    fn get(r: &mut Reader) -> Option<Self> {
+        Some(Vec::get(r)?.into_iter().collect())
+    }
+}
+
+/// Put a large map, encoding it on several threads. Its parts share nothing with each other.
+pub fn put_in_parts<K: Codec + Ord + Sync, V: Codec + Sync>(map: &HashMap<K, V>, w: &mut Writer) {
+    let mut items: Vec<(&K, &V)> = map.iter().collect();
+    items.sort_by_key(|(k, _)| *k);
+    let parts: Vec<&[(&K, &V)]> = items.chunks(PART_LEN).collect();
+    let parts = in_parallel(&parts, |part| {
+        let mut w = Writer::default();
+        part.len().put(&mut w);
+        for (k, v) in *part {
+            k.put(&mut w);
+            v.put(&mut w);
+        }
+        Arc::<[u8]>::from(w.out)
+    });
+    parts.put(w);
+}
+
+/// How many entries of a map are encoded together.
+const PART_LEN: usize = 1000;
+
+/// What `put_in_parts` wrote.
+pub fn get_in_parts<K, V>(r: &mut Reader) -> Option<HashMap<K, V>>
+where
+    K: Codec + Eq + Hash + Send,
+    V: Codec + Send,
+{
+    let parts: Vec<Arc<[u8]>> = Vec::get(r)?;
+    let parts = in_parallel(&parts, |part| Vec::<(K, V)>::get(&mut Reader::new(part)));
+    let parts: Vec<Vec<(K, V)>> = parts.into_iter().collect::<Option<_>>()?;
+    Some(parts.into_iter().flatten().collect())
+}
+
+impl<T: Codec + Ord> Codec for BTreeSet<T> {
+    fn put(&self, w: &mut Writer) {
+        self.len().put(w);
+        for v in self {
+            v.put(w);
+        }
+    }
+    fn get(r: &mut Reader) -> Option<Self> {
+        Some(Vec::get(r)?.into_iter().collect())
+    }
+}
+
+impl<K: Codec + Ord, V: Codec> Codec for BTreeMap<K, V> {
+    fn put(&self, w: &mut Writer) {
+        self.len().put(w);
+        for (k, v) in self {
             k.put(w);
             v.put(w);
         }
@@ -307,7 +445,7 @@ macro_rules! codec_struct {
                 let $t { $($f),* } = self;
                 $($f.put(w);)*
             }
-            fn get(r: &mut Reader) -> Option<Self> {
+            fn get(r: &mut $crate::kernel::codec::Reader) -> Option<Self> {
                 $(let $f = Codec::get(r)?;)*
                 Some($t { $($f),* })
             }
@@ -329,7 +467,7 @@ macro_rules! codec_enum {
                 }
             }
             #[deny(unreachable_patterns)]
-            fn get(r: &mut Reader) -> Option<Self> {
+            fn get(r: &mut $crate::kernel::codec::Reader) -> Option<Self> {
                 Some(match r.take(1)?[0] {
                     $($n => {
                         $($(let $a = Codec::get(r)?;)*)?
@@ -351,12 +489,12 @@ codec_struct! {
     KGhost { name, ty }
     KField { name, ty, align, inline }
     KVariant { tag, fields }
-    IxField { root, fields, width, signed }
-    FnAttrs { inline, cold, no_suspend, target, cc }
+    FnAttrs { inline, cold, target, cc, no_suspend }
     ImportCAttrs { nounwind, readonly, pure, alloc }
     DStruct { name, forall, layout, drop_fn, linear, invariant, fields, send, static_zero, align, derives, loc }
     DUnion { name, forall, variants, derives, loc }
     DEffect { name, kind, is_taint, params, ret_ty, requires, loc }
+    IxField { root, fields, width, signed }
     DConst { name, ty, init, loc }
     DGlobal { name, scope, ty, init, loc }
     DDispatchTable {
@@ -401,6 +539,7 @@ codec_enum! {
     DefRef {
         0 Struct(r), 1 Union(r), 2 Variant(r, tag), 3 Effect(r), 4 Const(r),
         5 Global(r), 6 DispatchTable(r), 7 Fn(r), 8 Actor(r), 9 Local(name),
+        10 BytesSugar(helpers),
     }
     MatchPat {
         0 Wild,
@@ -420,6 +559,8 @@ codec_enum! {
         0 Var(s), 1 Sym(s), 2 Keyword(k), 3 Int(v), 4 Float(v), 5 Bool(b),
         6 Char(c), 7 Str(s), 8 Bytes(b), 9 List(items),
     }
+    ObligationOutcome { 0 Pending, 1 Proven, 2 Refuted, 3 Unknown, 4 Trapped }
+    ProofTier { 0 Pending, 1 Tier1, 2 Cache, 3 Z3, 4 Trapped }
     IxBinOp { 0 Add, 1 Sub, 2 Mul, 3 BitAnd, 4 BitOr, 5 BitXor, 6 Shl, 7 LShr, 8 AShr }
     IxUnOp { 0 BitNot, 1 Neg }
     IxCastOp { 0 Zext, 1 Sext, 2 Trunc }
@@ -449,8 +590,6 @@ codec_enum! {
     LetKind { 0 Parallel, 1 Sequential, 2 Var }
     SwitchKey { 0 Lit(v), 1 Const(c) }
     Callee { 0 TopLevel(f), 1 Local(f) }
-    ObligationOutcome { 0 Pending, 1 Proven, 2 Refuted, 3 Unknown, 4 Trapped }
-    ProofTier { 0 Pending, 1 Tier1, 2 Cache, 3 Z3, 4 Trapped }
     ViewExpr {
         0 Field(e, name), 1 SliceAt(e, i), 2 SubSlice(e, i, len), 3 SplitAt(e, i), 4 ArraySlice(e),
         5 BoxDeref(e), 6 SharedDeref(e), 7 InDeref(e), 8 MaybeUninitDeref(e), 9 StaticRef(g),

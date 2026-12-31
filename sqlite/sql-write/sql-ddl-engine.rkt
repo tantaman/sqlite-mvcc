@@ -793,7 +793,7 @@
     (let-view ([(s n) (sql-cell-bytes v)])
       (let ([c (bv-apply-numeric (BvCell t 0 0 0 (bv-num-of t (field v i) (field v f)) 0 n) aff s n)])
         (cond
-          [(= (field c tag) t) (sql-cell-clone v)]
+          [(and (= (field c tag) t) (!= t SQLITE_FLOAT)) (sql-cell-clone v)]
           [(= (field c tag) SQLITE_INTEGER) (ddl-int-cell (field c ival) 0)]
           [(= (field c tag) SQLITE_FLOAT) (ddl-float-cell (field c fval))]
           [else (sql-cell-clone v)])))))

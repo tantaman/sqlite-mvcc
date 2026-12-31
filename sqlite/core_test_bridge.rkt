@@ -2570,8 +2570,8 @@
                             [mode : i32] [col : (Mut u64)]) -> i32
   (sql-write-check! cols n strict plain check_null mode col))
 
-(export-c (mvcc_write_unchanged [tag : i32] [aff : u8] [required : bool] [mode : i32]) -> bool
-  (sql-write-unchanged? tag aff required mode))
+(export-c (mvcc_write_unchanged [tag : i32] [f : f64] [aff : u8] [required : bool] [mode : i32]) -> bool
+  (sql-write-unchanged? tag f aff required mode))
 
 (export-c (mvcc_write_equal [at : i32] [ai : i64] [af : f64]
                             [a : (Ref (Slice u8 n))] [n : u64]

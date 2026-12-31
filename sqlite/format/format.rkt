@@ -1,9 +1,9 @@
-#lang db/format
+#lang bedrock
 
 ;; Real SQLite 3 Binary Record Format, Varint Codec, and Bounds-Proven CRC32.
 ;;
-;; Built on `#lang db/format` so every varint and binary record access is
-;; statically proven in bounds by Bedrock's QF_BV Z3 checker.
+;; Every varint and binary record access is statically proven in bounds by
+;; Bedrock's QF_BV Z3 checker.
 
 (require "../common/bytes.rkt"
          "value.rkt")
@@ -37,8 +37,91 @@
 (define-effect Corrupt #:abort)
 (define-effect DiskIO #:abort)
 
-;; SQLite 1-9 byte big-endian Huffman varint codec
-(define-varint-codec #:abort Corrupt)
+;; SQLite 1-9 byte big-endian Huffman varint codec (aborts `Corrupt`)
+(define-fn (varint-size [val : u64]) -> u64
+  #:inline always
+  #:ensures (and (>= result 1) (<= result 9))
+  (cond
+    [(likely (<= val #x7F))             1]
+    [(likely (<= val #x3FFF))           2]
+    [(<= val #x1FFFFF)                  3]
+    [(<= val #xFFFFFFF)                 4]
+    [(<= val #x7FFFFFFFF)               5]
+    [(<= val #x3FFFFFFFFFF)             6]
+    [(<= val #x1FFFFFFFFFFFF)           7]
+    [(<= val #xFFFFFFFFFFFFFF)          8]
+    [else                               9]))
+
+(define-fn (decode-varint [buf : (Ref (Slice u8 n))]
+                          [n : u64]
+                          [pos : (Mut u64)]) -> u64
+  #:effects (Corrupt)
+  (let ([start (deref pos)])
+    (when (unlikely (>= start n))
+      (perform Corrupt))
+    (let ([b0 (slice-ref buf start)]
+          [p1 (+! start 1)])
+      (if (likely (= (bitand b0 #x80) 0))
+          (begin
+            (mut-set! pos p1)
+            (zext u64 b0))
+          (loop ([i : u64 1]
+                 [p : u64 p1]
+                 [acc : u64 (zext u64 (bitand b0 #x7F))])
+            #:invariant (and (<= i 8) (<= p n))
+            (when (unlikely (>= p n))
+              (perform Corrupt))
+            (let ([b (slice-ref buf p)]
+                  [next-p (+! p 1)])
+              (if (= i 8)
+                  (begin
+                    (mut-set! pos next-p)
+                    (bitor (shl acc 8) (zext u64 b)))
+                  (let ([next-acc (bitor (shl acc 7) (zext u64 (bitand b #x7F)))])
+                    (if (= (bitand b #x80) 0)
+                        (begin
+                          (mut-set! pos next-p)
+                          next-acc)
+                        (recur (+! i 1) next-p next-acc))))))))))
+
+(define-fn (encode-varint [buf : (Mut (Slice u8 n))]
+                          [n : u64]
+                          [pos : (Mut u64)]
+                          [val : u64]) -> Unit
+  #:effects (Corrupt)
+  (let ([start (deref pos)])
+    (if (likely (<= val #x7F))
+        (begin
+          (when (unlikely (>= start n))
+            (perform Corrupt))
+          (slice-set! buf start (trunc u8 val))
+          (mut-set! pos (+! start 1)))
+        (let ([len (varint-size val)])
+          (unless (likely (and (>= n len) (<= start (- n len))))
+            (perform Corrupt))
+          (if (= len 9)
+              (begin
+                (slice-set! buf start       (bitor (trunc u8 (bitand (shr val 57) #x7F)) #x80))
+                (slice-set! buf (+ start 1) (bitor (trunc u8 (bitand (shr val 50) #x7F)) #x80))
+                (slice-set! buf (+ start 2) (bitor (trunc u8 (bitand (shr val 43) #x7F)) #x80))
+                (slice-set! buf (+ start 3) (bitor (trunc u8 (bitand (shr val 36) #x7F)) #x80))
+                (slice-set! buf (+ start 4) (bitor (trunc u8 (bitand (shr val 29) #x7F)) #x80))
+                (slice-set! buf (+ start 5) (bitor (trunc u8 (bitand (shr val 22) #x7F)) #x80))
+                (slice-set! buf (+ start 6) (bitor (trunc u8 (bitand (shr val 15) #x7F)) #x80))
+                (slice-set! buf (+ start 7) (bitor (trunc u8 (bitand (shr val 8)  #x7F)) #x80))
+                (slice-set! buf (+ start 8) (trunc u8 (bitand val #xFF)))
+                (mut-set! pos (+! start 9)))
+              (begin
+                (loop ([i : u64 0])
+                  #:invariant (<= i len)
+                  (when (< i len)
+                    (let* ([rem-bytes (- (- len 1) i)]
+                           [shift (* rem-bytes 7)]
+                           [raw-byte (trunc u8 (bitand (shr val shift) #x7F))]
+                           [out-byte (if (= rem-bytes 0) raw-byte (bitor raw-byte #x80))])
+                      (slice-set! buf (+ start i) out-byte)
+                      (recur (+! i 1)))))
+                (mut-set! pos (+! start len))))))))
 
 ;; Stack-local cursor for varint encoding/decoding
 (define-struct VarintPos #:layout c

@@ -10,7 +10,8 @@
   (exports
     (from "bytes.rkt"
       Bytes bytes-empty bytes-with-cap bytes-zeroed bytes-from-slice bytes-from-u8
-      bytes-from-i64-text bytes-from-u64-text bytes-from-f64-text bytes-append-i64-text!
+      bytes-from-i64-text bytes-from-u64-text bytes-from-f64-text
+    bytes-from-f64-exact-text bytes-from-f64-quoted-text bytes-append-i64-text!
       bytes-append-u64-text! bytes-clone bytes-len bytes-is-empty bytes-get bytes-set!
       bytes-reserve! bytes-push! bytes-push-be-u16! bytes-push-be-u32! bytes-push-be-u64!
       bytes-push-be-i64! bytes-append-slice! bytes-append! bytes-append-zeros! bytes-clear!
@@ -30,6 +31,9 @@
       bytes-parse-sub-i64 bytes-parse-sub-f64 bytes-truncate!)
     (from "crc32.rkt"
       crc32-slice)
+    (from "ext-syntax.rkt"
+      byte-in? put-lit! ext-id ext-lookup-code ci-at? lit-at? ext-name
+      ext-byte-in-slice? ext-lit-at-slice? ext-ci-at-slice?)
     (from "sql-text.rkt"
       ascii-lower-byte slice-cmp-nocase sql-utf8-next slice-utf8-count slice-utf8-skip
       sql-like? sql-glob? s3-valid-ref-name-slice?)
@@ -48,7 +52,8 @@
     sum-sub-int! sum-sub-real!)
   (entry "bytes.rkt"
     Bytes bytes-empty bytes-with-cap bytes-zeroed bytes-from-slice bytes-from-u8
-    bytes-from-i64-text bytes-from-u64-text bytes-from-f64-text bytes-append-i64-text!
+    bytes-from-i64-text bytes-from-u64-text bytes-from-f64-text
+    bytes-from-f64-exact-text bytes-from-f64-quoted-text bytes-append-i64-text!
     bytes-append-u64-text! bytes-clone bytes-len bytes-is-empty bytes-get bytes-set!
     bytes-reserve! bytes-push! bytes-push-be-u16! bytes-push-be-u32! bytes-push-be-u64!
     bytes-push-be-i64! bytes-append-slice! bytes-append! bytes-append-zeros! bytes-clear!
@@ -73,7 +78,8 @@
     decimal-lex-number! ParsedDecimal parse-decimal decimal-parse-real decimal-strict-real!
     decimal-uint! decimal-format-int! decimal-fmt-double decimal-fmt-g15 decimal-format-real!)
   (entry "ext-syntax.rkt"
-    byte-in? put-lit! ext-id ext-lookup-code ci-at? lit-at? ext-name)
+    byte-in? put-lit! ext-id ext-lookup-code ci-at? lit-at? ext-name
+    ext-byte-in-slice? ext-lit-at-slice? ext-ci-at-slice?)
   (entry "sql-builtin-ids.rkt"
     FN_ABS FN_LENGTH FN_LOWER FN_UPPER FN_SUBSTR FN_TRIM FN_REPLACE FN_INSTR FN_TYPEOF
     FN_IFNULL FN_COALESCE FN_NULLIF FN_IIF FN_ROUND FN_SIGN FN_HEX FN_UNICODE FN_CHAR FN_MIN

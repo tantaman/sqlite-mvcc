@@ -11,3 +11,9 @@ path = "src/main.rs"
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# For local development builds on this machine: compiles much faster, runs a little slower.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16

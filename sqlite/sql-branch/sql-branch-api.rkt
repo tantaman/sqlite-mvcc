@@ -8,8 +8,7 @@
 ;; `db_engine_sweep_objects`). Dogfoods Bedrock's nullable `(CFn ...)`
 ;; function pointers and eliminates per-entry heap copies in `db_engine_diff`.
 
-(require (for-syntax racket/base)
-         bedrock/unsafe
+(require bedrock/unsafe
          bedrock/std/vec
          "../common/bytes.rkt"
          "../common/sql-cell.rkt"
@@ -29,6 +28,8 @@
          br-engine-branch-list!
          br-engine-snapshot-list!
          br-engine-diff!
+         br-engine-diff-roots!
+         br-tx-diff-watched!
          br-engine-sweep!
          br-engine-stats!
          br-engine-obj-stats!
@@ -232,19 +233,11 @@
 ;; Zero-Copy Diff Streaming & Sweep Stats Dispatchers
 ;; ============================================================================
 
-(define-fn (br-engine-diff! [eng : (Ref DbEngine)]
-                            [a-kind : i32] [a-name : (Ref (Slice u8 alen))] [alen : u64]
-                            [b-kind : i32] [b-name : (Ref (Slice u8 blen))] [blen : u64]
-                            [flags : i32]
-                            [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
-                            [user-data : (Ptr u8)]
-                            [out-stats : (Ptr u8)]) -> i32
-  (when (not (unsafe (ptr-null? out-stats)))
-    (unsafe (ptr-write! (ptr-cast BrAbiDiffStats out-stats) (BrAbiDiffStats 0 0 0))))
-  (let* ([ab (if (> alen 0) (bytes-from-slice a-name alen) (bytes-empty))]
-         [bb (if (> blen 0) (bytes-from-slice b-name blen) (bytes-empty))]
-         [res (db-engine-diff-refs eng a-kind ab b-kind bb (!= (bitand flags 1) 0))]
-         [rc (field res rc)])
+(define-fn (br-emit-diff-result! [res : (Ref DiffResult)]
+                                 [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
+                                 [user-data : (Ptr u8)]
+                                 [out-stats : (Ptr u8)]) -> i32
+  (let ([rc (field res rc)])
     (when (!= rc 0)
       (return (br-rc-to-db-rc rc)))
     (let ([cnt (with-view ([es res -> entries]) (vec-len es))])
@@ -278,6 +271,42 @@
                           (set! stop (unsafe (cfn-call cb user-data (mut-as-ptr ent)))))))))
                 (recur (+ i 1))))))))
     BR_DB_OK))
+
+(define-fn (br-engine-diff! [eng : (Ref DbEngine)]
+                            [a-kind : i32] [a-name : (Ref (Slice u8 alen))] [alen : u64]
+                            [b-kind : i32] [b-name : (Ref (Slice u8 blen))] [blen : u64]
+                            [flags : i32]
+                            [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
+                            [user-data : (Ptr u8)]
+                            [out-stats : (Ptr u8)]) -> i32
+  (when (not (unsafe (ptr-null? out-stats)))
+    (unsafe (ptr-write! (ptr-cast BrAbiDiffStats out-stats) (BrAbiDiffStats 0 0 0))))
+  (let* ([ab (if (> alen 0) (bytes-from-slice a-name alen) (bytes-empty))]
+         [bb (if (> blen 0) (bytes-from-slice b-name blen) (bytes-empty))]
+         [res (db-engine-diff-refs eng a-kind ab b-kind bb (!= (bitand flags 1) 0))])
+    (br-emit-diff-result! res cb user-data out-stats)))
+
+(define-fn (br-engine-diff-roots! [eng : (Ref DbEngine)]
+                                  [root-a : (Ref (Shared DbRoot))]
+                                  [root-b : (Ref (Shared DbRoot))]
+                                  [flags : i32]
+                                  [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
+                                  [user-data : (Ptr u8)]
+                                  [out-stats : (Ptr u8)]) -> i32
+  (when (not (unsafe (ptr-null? out-stats)))
+    (unsafe (ptr-write! (ptr-cast BrAbiDiffStats out-stats) (BrAbiDiffStats 0 0 0))))
+  (let ([res (db-engine-diff-roots eng root-a root-b (!= (bitand flags 1) 0))])
+    (br-emit-diff-result! res cb user-data out-stats)))
+
+(define-fn (br-tx-diff-watched! [tx : (Mut TxState)]
+                                [watched : (Ref (Vec Bytes))]
+                                [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
+                                [user-data : (Ptr u8)]
+                                [out-stats : (Ptr u8)]) -> i32
+  (when (not (unsafe (ptr-null? out-stats)))
+    (unsafe (ptr-write! (ptr-cast BrAbiDiffStats out-stats) (BrAbiDiffStats 0 0 0))))
+  (let ([res (db-tx-diff-dirty! tx watched)])
+    (br-emit-diff-result! res cb user-data out-stats)))
 
 (define-fn (br-engine-sweep! [eng : (Ref DbEngine)]
                              [grace-ttl-ms : i64]
@@ -389,19 +418,9 @@
   (let-view ([(s n) (bytes-slice b)])
     (sql-result-copy 3 0 s n)))
 
-(define-syntax (br-text-lit stx)
-  (syntax-case stx ()
-    [(_ str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [len (length bs)])
-       (if (= len 0)
-           #'(let ([nil : (Array u8 1) (array-make 0)])
-               (let-view ([es (array-slice nil)])
-                 (let-view ([e0 (sub-slice es 0 0)])
-                   (sql-result-copy 3 0 e0 0))))
-           #`(let ([arr : (Array u8 #,(datum->syntax stx len)) (array-make #,@(map (lambda (b) (datum->syntax stx b)) bs))])
-               (let-view ([ns (array-slice arr)])
-                 (sql-result-copy 3 0 ns #,(datum->syntax stx len))))))]))
+(define-syntax-rule (br-text-lit str)
+  (let-view ([(ns len) (slice-lit str)])
+    (sql-result-copy 3 0 ns len)))
 
 (define-fn (br-bytes-eq-main? [b : (Ref Bytes)]) -> bool
   (let-view ([(s n) (bytes-slice b)])

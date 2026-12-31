@@ -178,7 +178,15 @@
          dsql-exec-lane-delete-manifest!
          dsql-exec-lane-req-is-tx
          dsql-exec-lane-req-branch
-         dsql-exec-lane-exec!)
+         dsql-exec-lane-exec!
+         dsql-exec-lane-ivm-step!
+         dsql-exec-lane-ivm-bind!
+         dsql-exec-lane-ivm-events-seq
+         dsql-exec-lane-ivm-events-json
+         dsql-exec-lane-ivm-sub-register!
+         dsql-exec-lane-ivm-sub-ready
+         dsql-exec-lane-ivm-sub-poll!
+         dsql-exec-lane-ivm-sub-remove!)
 
 ;; ============================================================================
 ;; Constants matching `include/mvcc_sqlite.h`
@@ -581,6 +589,38 @@
             [stmt_timeout_ms : u64]
             [time_slice_us : u64]
             [out_exec_status : (Ptr i32)]
+            [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
+(import-c (daemon_exec_lane_ivm_step_c
+            [eng : (Ptr u8)]
+            [body : (Ptr u8)] [blen : u64]
+            [readonly_token : i32]
+            [stmt_timeout_ms : u64]
+            [time_slice_us : u64]
+            [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
+(import-c (daemon_exec_lane_ivm_bind_c
+            [eng : (Ptr u8)]
+            [db : (Ptr u8)] [dlen : u64]
+            [branch : (Ptr u8)] [blen : u64]
+            [stmt_timeout_ms : u64]
+            [time_slice_us : u64]
+            [create_if_missing : i32]) -> Unit)
+(import-c (daemon_exec_lane_ivm_events_seq_c) -> u64)
+(import-c (daemon_exec_lane_ivm_events_json_c
+            [after_seq : u64]
+            [dst : (Ptr u8)] [cap : u64]) -> u64)
+(import-c (daemon_exec_lane_ivm_sub_register_c
+            [eng : (Ptr u8)]
+            [body : (Ptr u8)] [blen : u64]
+            [readonly_token : i32]
+            [stmt_timeout_ms : u64]
+            [time_slice_us : u64]
+            [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
+(import-c (daemon_exec_lane_ivm_sub_ready_c [sub_id : (Ptr u8)] [slen : u64]) -> i32)
+(import-c (daemon_exec_lane_ivm_sub_poll_c
+            [sub_id : (Ptr u8)] [slen : u64]
+            [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
+(import-c (daemon_exec_lane_ivm_sub_remove_c
+            [sub_id : (Ptr u8)] [slen : u64]
             [out_ptr : (Ptr (Ptr u8))] [out_len : (Ptr u64)]) -> i32)
 (import-c (daemon_exec_lane_free_c [ptr : (Ptr u8)] [len : u64]) -> Unit)
 (import-c (daemon_exec_lane_evict_engine_c [eng : (Ptr u8)]) -> Unit)
@@ -1709,3 +1749,116 @@
                               (daemon_exec_lane_exec_c ep (slice-as-ptr sl) n ro stmt-timeout-ms time-slice-us
                                                        (mut-as-ptr est) (mut-as-ptr rp) (mut-as-ptr rl))))])
                 (ExecLaneResp st est (exec-lane-copy-and-free rp rl)))))))))
+
+(define-fn (dsql-exec-lane-ivm-step! [e : (Ref DSqlEngine)]
+                                     [body : (Ref Bytes)]
+                                     [readonly-token? : bool]
+                                     [stmt-timeout-ms : u64]
+                                     [time-slice-us : u64]) -> ExecLaneResp
+  (let ([n (bytes-len body)]
+        [ro : i32 (if readonly-token? 1 0)])
+    (unsafe
+      (let ([ep (field e ptr)])
+        (if (ptr-null? ep)
+            (ExecLaneResp 500 500 (bytes-lit "{\"ok\":false,\"status\":500,\"error_code\":\"E_INTERNAL\",\"message\":\"engine unavailable\"}"))
+            (begin
+              (var [rp : (Ptr u8) (null-ptr u8)])
+              (var [rl : u64 0])
+              (let ([st (if (= n 0)
+                            (daemon_exec_lane_ivm_step_c ep (null-ptr u8) 0 ro stmt-timeout-ms time-slice-us
+                                                         (mut-as-ptr rp) (mut-as-ptr rl))
+                            (let-view ([(sl _sn) (bytes-slice body)])
+                              (daemon_exec_lane_ivm_step_c ep (slice-as-ptr sl) n ro stmt-timeout-ms time-slice-us
+                                                           (mut-as-ptr rp) (mut-as-ptr rl))))])
+                (ExecLaneResp st st (exec-lane-copy-and-free rp rl)))))))))
+
+(define-fn (dsql-exec-lane-ivm-bind! [e : (Ref DSqlEngine)]
+                                     [db-name : (Ref Bytes)]
+                                     [branch-name : (Ref Bytes)]
+                                     [stmt-timeout-ms : u64]
+                                     [time-slice-us : u64]
+                                     [create-if-missing? : bool]) -> Unit
+  (let ([dn (bytes-len db-name)]
+        [bn (bytes-len branch-name)]
+        [cr : i32 (if create-if-missing? 1 0)])
+    (unsafe
+      (let ([ep (field e ptr)])
+        (unless (ptr-null? ep)
+          (if (> dn 0)
+              (let-view ([(dsl _dn) (bytes-slice db-name)])
+                (if (> bn 0)
+                    (let-view ([(bsl _bn) (bytes-slice branch-name)])
+                      (daemon_exec_lane_ivm_bind_c ep (slice-as-ptr dsl) dn (slice-as-ptr bsl) bn
+                                                   stmt-timeout-ms time-slice-us cr))
+                    (daemon_exec_lane_ivm_bind_c ep (slice-as-ptr dsl) dn (null-ptr u8) 0
+                                                 stmt-timeout-ms time-slice-us cr)))
+              (if (> bn 0)
+                  (let-view ([(bsl _bn) (bytes-slice branch-name)])
+                    (daemon_exec_lane_ivm_bind_c ep (null-ptr u8) 0 (slice-as-ptr bsl) bn
+                                                 stmt-timeout-ms time-slice-us cr))
+                  (daemon_exec_lane_ivm_bind_c ep (null-ptr u8) 0 (null-ptr u8) 0
+                                               stmt-timeout-ms time-slice-us cr))))))))
+
+(define-fn (dsql-exec-lane-ivm-events-seq) -> u64
+  (unsafe (daemon_exec_lane_ivm_events_seq_c)))
+
+(define-fn (dsql-exec-lane-ivm-events-json [after-seq : u64]) -> Bytes
+  (let ([buf (bytes-zeroed 65536)])
+    (var [written : u64 0])
+    (unsafe
+      (let-view ([(dl dcap) (bytes-mut-slice buf)])
+        (set! written (daemon_exec_lane_ivm_events_json_c after-seq (slice-as-ptr dl) dcap))))
+    (let ([clamped (if (> written 65536) 65536 written)])
+      (bytes-sub-copy buf 0 clamped))))
+
+(define-fn (dsql-exec-lane-ivm-sub-register! [e : (Ref DSqlEngine)]
+                                             [body : (Ref Bytes)]
+                                             [readonly-token? : bool]
+                                             [stmt-timeout-ms : u64]
+                                             [time-slice-us : u64]) -> ExecLaneResp
+  (let ([n (bytes-len body)]
+        [ro : i32 (if readonly-token? 1 0)])
+    (unsafe
+      (let ([ep (field e ptr)])
+        (if (ptr-null? ep)
+            (ExecLaneResp 500 500 (bytes-lit "{\"error\":{\"code\":\"E_INTERNAL\",\"message\":\"engine unavailable\"}}"))
+            (begin
+              (var [rp : (Ptr u8) (null-ptr u8)])
+              (var [rl : u64 0])
+              (let ([st (if (= n 0)
+                            (daemon_exec_lane_ivm_sub_register_c ep (null-ptr u8) 0 ro stmt-timeout-ms time-slice-us
+                                                                 (mut-as-ptr rp) (mut-as-ptr rl))
+                            (let-view ([(sl _sn) (bytes-slice body)])
+                              (daemon_exec_lane_ivm_sub_register_c ep (slice-as-ptr sl) n ro stmt-timeout-ms time-slice-us
+                                                                   (mut-as-ptr rp) (mut-as-ptr rl))))])
+                (ExecLaneResp st st (exec-lane-copy-and-free rp rl)))))))))
+
+(define-fn (dsql-exec-lane-ivm-sub-ready [sub-id : (Ref Bytes)]) -> i32
+  (let ([n (bytes-len sub-id)])
+    (if (= n 0)
+        -1
+        (unsafe
+          (let-view ([(sl _sn) (bytes-slice sub-id)])
+            (daemon_exec_lane_ivm_sub_ready_c (slice-as-ptr sl) n))))))
+
+(define-fn (dsql-exec-lane-ivm-sub-poll! [sub-id : (Ref Bytes)]) -> ExecLaneResp
+  (let ([n (bytes-len sub-id)])
+    (unsafe
+      (var [rp : (Ptr u8) (null-ptr u8)])
+      (var [rl : u64 0])
+      (let ([st (if (= n 0)
+                    (daemon_exec_lane_ivm_sub_poll_c (null-ptr u8) 0 (mut-as-ptr rp) (mut-as-ptr rl))
+                    (let-view ([(sl _sn) (bytes-slice sub-id)])
+                      (daemon_exec_lane_ivm_sub_poll_c (slice-as-ptr sl) n (mut-as-ptr rp) (mut-as-ptr rl))))])
+        (ExecLaneResp st st (exec-lane-copy-and-free rp rl))))))
+
+(define-fn (dsql-exec-lane-ivm-sub-remove! [sub-id : (Ref Bytes)]) -> ExecLaneResp
+  (let ([n (bytes-len sub-id)])
+    (unsafe
+      (var [rp : (Ptr u8) (null-ptr u8)])
+      (var [rl : u64 0])
+      (let ([st (if (= n 0)
+                    (daemon_exec_lane_ivm_sub_remove_c (null-ptr u8) 0 (mut-as-ptr rp) (mut-as-ptr rl))
+                    (let-view ([(sl _sn) (bytes-slice sub-id)])
+                      (daemon_exec_lane_ivm_sub_remove_c (slice-as-ptr sl) n (mut-as-ptr rp) (mut-as-ptr rl))))])
+        (ExecLaneResp st st (exec-lane-copy-and-free rp rl))))))

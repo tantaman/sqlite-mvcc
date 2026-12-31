@@ -778,6 +778,43 @@
   (rt-db-engine-diff (rt-handle-from-ptr engine) a_ref_kind a_name b_ref_kind b_name
                      flags cb user_data out_stats))
 
+(export-c (db_engine_pin_current_root [engine : (Ptr u8)] [out_pin : (Ptr u8)]) -> i32
+  (rt-db-engine-pin-current-root! (rt-handle-from-ptr engine) out_pin))
+
+(export-c (db_root_pin_txid [pin : (Ptr u8)]) -> u64
+  (rt-db-root-pin-txid (rt-handle-from-ptr pin)))
+
+(export-c (db_root_pin_lineage [pin : (Ptr u8)]) -> u64
+  (rt-db-root-pin-lineage (rt-handle-from-ptr pin)))
+
+(export-c (db_root_pin_release [pin : (Ptr u8)]) -> Unit
+  (rt-db-root-pin-release! (rt-handle-from-ptr pin)))
+
+(export-c (db_engine_diff_pins
+            [engine : (Ptr u8)]
+            [pin_a : (Ptr u8)] [pin_b : (Ptr u8)]
+            [flags : i32]
+            [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
+            [user_data : (Ptr u8)]
+            [out_stats : (Ptr u8)]) -> i32
+  (rt-db-engine-diff-pins (rt-handle-from-ptr engine)
+                          (rt-handle-from-ptr pin_a)
+                          (rt-handle-from-ptr pin_b)
+                          flags cb user_data out_stats))
+
+(export-c (db_conn_open_pinned
+            [engine : (Ptr u8)] [worker : (Ptr u8)]
+            [pin : (Ptr u8)] [out_conn : (Ptr u8)]) -> i32
+  (rt-db-conn-open-pinned! (rt-handle-from-ptr engine) worker (rt-handle-from-ptr pin) out_conn))
+
+(export-c (db_tx_diff_watched
+            [conn : (Ptr u8)]
+            [table_names : (Ptr u8)] [table_count : u64]
+            [cb : (CFn ((Ptr u8) (Ptr BrAbiDiffEntry)) -> i32)]
+            [user_data : (Ptr u8)]
+            [out_stats : (Ptr u8)]) -> i32
+  (rt-db-tx-diff-watched (rt-handle-from-ptr conn) table_names table_count cb user_data out_stats))
+
 (export-c (db_engine_sweep_objects [engine : (Ptr u8)] [grace_ttl_ms : i64]
                                    [out_stats : (Ptr u8)]) -> i32
   (rt-db-engine-sweep-objects! (rt-handle-from-ptr engine) grace_ttl_ms out_stats))
@@ -1461,6 +1498,24 @@
                                                (field pr last-origin)))])
              0)
            [(ReplCorrupt) -1])]
+        [(= kind 14)
+         (let* ([_v2 (cow-freelist-is-v2? b)]
+                [rt  (cow-freelist-v2-decode-root b)]
+                [re  (let-view ([es (field rt entries)])
+                       (cow-freelist-v2-encode-root
+                         (field rt front-pid) (field rt front-txid) (field rt front-chain-min)
+                         (field rt back-pid) (field rt back-txid) (field rt back-chain-min)
+                         es))])
+           (if (and _v2 (bytes-eq? b re)) 0 -2))]
+        [(= kind 15)
+         (let* ([_v2 (cow-freelist-is-v2? b)]
+                [bk  (cow-freelist-v2-decode-block b)]
+                [re  (let-view ([es (field bk entries)])
+                       (cow-freelist-v2-encode-block-range
+                         (field bk next-pid) (field bk next-txid)
+                         (field bk chain-min) (field bk next-chain-min)
+                         es 0 (vec-len es)))])
+           (if (and _v2 (bytes-eq? b re)) 0 -2))]
         [else -1])
       [(Corrupt) -1])))
 

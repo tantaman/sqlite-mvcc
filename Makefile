@@ -366,7 +366,7 @@ BEDROCK_SRCS := sqlite/core_bridge.rkt bedrock/std/cstring.rkt bedrock/std/optio
                 sqlite/runtime/vm.rkt \
                 sqlite/runtime/os-runtime.rkt
 
-.PHONY: all dev pgo sqlite-core lib cli daemon test-daemon-server fuzz-daemon-libfuzzer wasm wasm-lib wasm-fast wasm-bench pages-site test-wasm-sqlite web cf-deploy volcano-bench bakeoff speedtest1 planner-bakeoff slt test-multiprocess test-production test-volcano test-s3 test-gcs test-time-slice test-branching test-replication test-crash-torture test-power-loss test-drivers fuzz-diff fuzz-concurrent fuzz-libfuzzer test-sql-ext bench tsan asan ubsan clean
+.PHONY: all dev pgo sqlite-core lib cli daemon test-daemon-server fuzz-daemon-libfuzzer fuzz-daemon-raft test-dst-mvcc test-dst-raft wasm wasm-lib wasm-fast wasm-bench pages-site test-wasm-sqlite web cf-deploy volcano-bench bakeoff speedtest1 planner-bakeoff slt test-multiprocess test-production test-volcano test-s3 test-gcs test-time-slice test-branching test-replication test-crash-torture test-power-loss test-drivers fuzz-diff fuzz-concurrent fuzz-libfuzzer test-sql-ext bench tsan asan ubsan clean
 
 all: sqlite-core lib cli daemon
 
@@ -495,7 +495,7 @@ $(CLI_BIN): sqlite/cli.c include/mvcc_sqlite.h $(STATIC_LIB)
 cli: $(CLI_BIN)
 
 # Remote MVCC SQLite Daemon (`sqlite-mvccd`)
-$(DAEMON_PROTO_OBJ): $(DAEMON_PROTO_SRCS) sqlite/common/bytes.rkt sqlite/s3/s3-crypto.rkt sqlite/s3/s3-http.rkt sqlite/json/ext-json-tree.rkt sqlite/json/ext-json-string.rkt | $(BUILD_DIR)
+$(DAEMON_PROTO_OBJ): $(DAEMON_PROTO_SRCS) sqlite/common/bytes.rkt sqlite/common/decimal.rkt sqlite/s3/s3-crypto.rkt sqlite/s3/s3-http.rkt sqlite/json/ext-json-tree.rkt sqlite/json/ext-json-string.rkt bedrock/std/str.rkt | $(BUILD_DIR)
 	./bin/lang-maker build daemon/bridge.rkt \
 		-o $@ --external-runtime --whole-program \
 		--emit-h $(DAEMON_PROTO_HDR) --audit $(DAEMON_PROTO_AUDIT) \
@@ -505,7 +505,7 @@ $(DAEMON_PROTO_OBJ): $(DAEMON_PROTO_SRCS) sqlite/common/bytes.rkt sqlite/s3/s3-c
 $(DAEMON_PROTO_HDR) $(DAEMON_PROTO_AUDIT): $(DAEMON_PROTO_OBJ)
 	@test -f $@ || rm -f $(DAEMON_PROTO_OBJ)
 
-$(DAEMON_CORE_BR_OBJ): $(DAEMON_CORE_BR_SRCS) sqlite/common/bytes.rkt sqlite/s3/s3-crypto.rkt sqlite/s3/s3-http.rkt sqlite/json/ext-json-tree.rkt sqlite/json/ext-json-string.rkt bedrock/std/vec.rkt bedrock/std/hashmap.rkt bedrock/std/sync.rkt bedrock/std/bytes-sugar.rkt | $(BUILD_DIR)
+$(DAEMON_CORE_BR_OBJ): $(DAEMON_CORE_BR_SRCS) sqlite/common/bytes.rkt sqlite/common/decimal.rkt sqlite/s3/s3-crypto.rkt sqlite/s3/s3-http.rkt sqlite/json/ext-json-tree.rkt sqlite/json/ext-json-string.rkt bedrock/std/vec.rkt bedrock/std/hashmap.rkt bedrock/std/sync.rkt bedrock/std/bytes-sugar.rkt bedrock/std/str.rkt | $(BUILD_DIR)
 	./bin/lang-maker build daemon/server_bridge.rkt \
 		-o $@ --external-runtime --whole-program \
 		--emit-h $(DAEMON_CORE_BR_HDR) --audit $(DAEMON_CORE_BR_AUDIT) \
@@ -541,6 +541,15 @@ test-daemon-server: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) tes
 
 test-daemon-raft: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) tests/test_daemon_raft.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_daemon_raft
+
+fuzz-daemon-raft: $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) tests/fuzz_daemon_raft.c tests/http_client.h tests/s3_server.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -Iraft -I$(BUILD_DIR) tests/fuzz_daemon_raft.c $(DAEMON_LIB) $(RAFT_LIB) $(STATIC_LIB) $(EXEC_LANE_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_daemon_raft
+
+test-dst-mvcc:
+	./bin/lang-maker test tests/dst-mvcc.rkt --sanitize address
+
+test-dst-raft:
+	./bin/lang-maker test tests/dst-raft.rkt --sanitize address
 
 # Bedrock-Verified Raft Write-Back `db_object_store_ops` Tier
 $(RAFT_CORE_OBJ): $(RAFT_BEDROCK_SRCS) sqlite/common/bytes.rkt sqlite/common/crc32.rkt | $(BUILD_DIR)
@@ -769,6 +778,10 @@ test-safe-aggregate: $(STATIC_LIB) $(CORE_TEST_OBJ) $(CORE_TEST_HDR) tests/test_
 test-integrity: $(STATIC_LIB) tests/test_integrity.c sqlite/core_api.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I$(BUILD_DIR) tests/test_integrity.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_integrity
 
+.PHONY: test-ivm-diff
+test-ivm-diff: $(STATIC_LIB) tests/test_ivm_diff.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS) tests/test_ivm_diff.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_ivm_diff
+
 test-crash-torture: $(STATIC_LIB) tests/test_crash_torture.c | $(BUILD_DIR)
 	$(CC) -O2 -std=c11 -Wall -Wextra -Iinclude tests/test_crash_torture.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_crash_torture
 
@@ -782,8 +795,11 @@ test-native-sim: $(STATIC_LIB) tests/test_native_sim.c | $(BUILD_DIR)
 test-drivers: $(SHARED_LIB)
 	bash tests/drivers/run_drivers.sh --audit
 
-fuzz-diff: $(STATIC_LIB) tests/fuzz_diff.c tests/fuzz_common.h | $(BUILD_DIR)
-	$(CC) -O2 -std=c11 -Wall -Wextra -Iinclude tests/fuzz_diff.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_diff
+FUZZ_DIFF_SRCS := tests/fuzz_diff.c tests/fuzz_ring.c
+FUZZ_DIFF_HDRS := tests/fuzz_common.h tests/fuzz_clients.h tests/fuzz_ring.h tests/fuzz_ring_fault.h tests/http_client.h tests/s3_server.h
+
+fuzz-diff: $(STATIC_LIB) $(FUZZ_DIFF_SRCS) $(FUZZ_DIFF_HDRS) | $(BUILD_DIR)
+	$(CC) -O2 -std=c11 -Wall -Wextra -Iinclude $(FUZZ_DIFF_SRCS) $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_diff
 
 fuzz-concurrent: $(STATIC_LIB) tests/fuzz_concurrent.c | $(BUILD_DIR)
 	$(CC) -O2 -std=c11 -Wall -Wextra -Iinclude tests/fuzz_concurrent.c $(STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_concurrent
@@ -796,6 +812,22 @@ FUZZ_JOBS  ?= 4
 .PHONY: fuzz-seeds
 fuzz-seeds: fuzz-diff
 	@printf '%s\n' $(FUZZ_SEEDS) | xargs -P $(FUZZ_JOBS) -n 1 sh tests/fuzz_seed.sh $(BUILD_DIR)
+
+# The same fuzzer in each ring around the library: the daemon, the daemon while
+# it is killed, a Raft cluster, and (when present) the JavaScript client. See docs/sqlite/fuzzing.md.
+FUZZ_RINGS       ?= library daemon disk-kill s3-kill raft-kill $(if $(wildcard tests/fuzz_ring_client.mjs),client client-kill client-raft-kill)
+FUZZ_RING_SEEDS  ?= 1 2 177
+FUZZ_RING_ROUNDS ?= 5
+
+$(BUILD_DIR)/fuzz_ring_fault.so: tests/fuzz_ring_fault.c tests/fuzz_ring_fault.h | $(BUILD_DIR)
+	$(CC) -O2 -std=c11 -Wall -Wextra -shared -fPIC tests/fuzz_ring_fault.c -ldl -o $@
+
+.PHONY: fuzz-rings fuzz-rings-build
+fuzz-rings-build: fuzz-diff $(DAEMON_BIN) $(if $(filter Linux,$(UNAME_S)),$(BUILD_DIR)/fuzz_ring_fault.so)
+
+fuzz-rings: fuzz-rings-build
+	@for ring in $(FUZZ_RINGS); do for seed in $(FUZZ_RING_SEEDS); do echo "$$ring $$seed"; done; done | \
+		xargs -P $(FUZZ_JOBS) -L 1 sh -c 'sh tests/fuzz_ring.sh $(BUILD_DIR) "$$0" "$$1" $(FUZZ_RING_ROUNDS)'
 
 .PHONY: fuzz-object
 fuzz-object: $(STATIC_LIB) tests/fuzz_object_store.c | $(BUILD_DIR)
@@ -917,7 +949,7 @@ $(BUILD_DIR)/test_daemon_raft_tsan: $(TSAN_DIR)/daemon_core_br.o $(DAEMON_CORE_B
 $(BUILD_DIR)/test_replication_tsan: $(TSAN_STATIC_LIB) tests/test_replication.c | $(BUILD_DIR)
 	$(CC) $(TSAN_CFLAGS) tests/test_replication.c $(TSAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_replication_tsan
 
-tsan: $(TSAN_STATIC_LIB) $(BUILD_DIR)/bench_mvcc_tsan $(BUILD_DIR)/test_s3_backend_tsan $(TSAN_GCS_TESTS) $(BUILD_DIR)/test_time_slice_tsan $(BUILD_DIR)/test_branching_tsan $(BUILD_DIR)/fuzz_concurrent_tsan $(BUILD_DIR)/fuzz_object_tsan $(BUILD_DIR)/test_correctness_fixes_tsan $(BUILD_DIR)/test_alter_and_types_tsan $(BUILD_DIR)/test_daemon_server_tsan $(BUILD_DIR)/test_replication_tsan
+tsan: $(TSAN_STATIC_LIB) $(BUILD_DIR)/bench_mvcc_tsan $(BUILD_DIR)/test_s3_backend_tsan $(TSAN_GCS_TESTS) $(BUILD_DIR)/test_time_slice_tsan $(BUILD_DIR)/test_branching_tsan $(BUILD_DIR)/fuzz_concurrent_tsan $(BUILD_DIR)/fuzz_object_tsan $(BUILD_DIR)/test_correctness_fixes_tsan $(BUILD_DIR)/test_alter_and_types_tsan $(BUILD_DIR)/test_daemon_server_tsan $(BUILD_DIR)/test_replication_tsan $(BUILD_DIR)/test_hybrid_torture_tsan $(BUILD_DIR)/test_code_and_branch_torture_tsan
 
 # AddressSanitizer static library (`build/asan/libsqlite_mvcc.a`)
 $(ASAN_CORE_OBJ): $(BEDROCK_SRCS) | $(ASAN_DIR)
@@ -958,8 +990,8 @@ $(ASAN_STATIC_LIB): $(ASAN_C_API_OBJ) $(ASAN_S3_STORE_OBJ) $(ASAN_GCS_OBJS) $(AS
 	@rm -f $@
 	$(AR) rcs $@ $^
 
-$(BUILD_DIR)/fuzz_diff_asan: $(ASAN_STATIC_LIB) tests/fuzz_diff.c tests/fuzz_common.h | $(BUILD_DIR)
-	$(CC) $(ASAN_CFLAGS) tests/fuzz_diff.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_diff_asan
+$(BUILD_DIR)/fuzz_diff_asan: $(ASAN_STATIC_LIB) $(FUZZ_DIFF_SRCS) $(FUZZ_DIFF_HDRS) | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) $(FUZZ_DIFF_SRCS) $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_diff_asan
 
 $(BUILD_DIR)/fuzz_concurrent_asan: $(ASAN_STATIC_LIB) tests/fuzz_concurrent.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/fuzz_concurrent.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/fuzz_concurrent_asan
@@ -987,6 +1019,9 @@ $(BUILD_DIR)/test_read_paths_asan: $(ASAN_STATIC_LIB) tests/test_read_paths.c | 
 
 $(BUILD_DIR)/test_integrity_asan: $(ASAN_STATIC_LIB) tests/test_integrity.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/test_integrity.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_integrity_asan
+
+$(BUILD_DIR)/test_ivm_diff_asan: $(ASAN_STATIC_LIB) tests/test_ivm_diff.c | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) tests/test_ivm_diff.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 $(BUILD_DIR)/test_write_paths_asan: $(ASAN_STATIC_LIB) tests/test_write_paths.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) tests/test_write_paths.c $(ASAN_STATIC_LIB) $(LDFLAGS) -o $(BUILD_DIR)/test_write_paths_asan
@@ -1040,14 +1075,18 @@ $(BUILD_DIR)/test_daemon_server_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE
 $(BUILD_DIR)/test_daemon_raft_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) $(ASAN_EXEC_LANE_LIB) daemon/core.c daemon/http_server.c daemon/exec_lane.c daemon/exec_lane.h raft/runtime.c raft/tls.c raft/s3_http_client.c tests/test_daemon_raft.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/test_daemon_raft.c daemon/core.c daemon/http_server.c daemon/exec_lane.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_core_br.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(ASAN_EXEC_LANE_LIB) $(LDFLAGS) -o $@
 
+$(BUILD_DIR)/fuzz_daemon_raft_asan: $(ASAN_DIR)/daemon_core_br.o $(DAEMON_CORE_BR_HDR) $(ASAN_DIR)/raft_core.o $(RAFT_CORE_HDR) $(ASAN_STATIC_LIB) $(ASAN_EXEC_LANE_LIB) daemon/core.c daemon/http_server.c daemon/exec_lane.c daemon/exec_lane.h raft/runtime.c raft/tls.c raft/s3_http_client.c tests/fuzz_daemon_raft.c tests/http_client.h tests/s3_server.h | $(BUILD_DIR)
+	$(CC) $(ASAN_CFLAGS) -Iraft -I$(BUILD_DIR) tests/fuzz_daemon_raft.c daemon/core.c daemon/http_server.c daemon/exec_lane.c raft/runtime.c raft/tls.c raft/s3_http_client.c $(ASAN_DIR)/daemon_core_br.o $(ASAN_DIR)/raft_core.o $(ASAN_STATIC_LIB) $(ASAN_EXEC_LANE_LIB) $(LDFLAGS) -o $@
+
 $(BUILD_DIR)/fuzz_daemon_proto_asan: $(ASAN_DIR)/daemon_proto.o $(DAEMON_PROTO_HDR) $(ASAN_STATIC_LIB) tests/fuzz_daemon_proto.c | $(BUILD_DIR)
 	$(CC) $(ASAN_CFLAGS) -DFUZZ_STANDALONE tests/fuzz_daemon_proto.c $(ASAN_DIR)/daemon_proto.o $(ASAN_STATIC_LIB) $(LDFLAGS) -o $@
 
 asan: $(ASAN_STATIC_LIB) $(BUILD_DIR)/fuzz_diff_asan $(BUILD_DIR)/fuzz_concurrent_asan $(BUILD_DIR)/fuzz_object_asan $(BUILD_DIR)/fuzz_libfuzzer_asan $(BUILD_DIR)/bench_mvcc_asan \
       $(BUILD_DIR)/test_safe_sql_asan $(BUILD_DIR)/test_safe_aggregate_asan $(BUILD_DIR)/test_safe_writes_asan \
       $(BUILD_DIR)/test_production_asan $(BUILD_DIR)/test_volcano_asan $(BUILD_DIR)/test_crash_torture_asan \
-      $(BUILD_DIR)/test_read_paths_asan $(BUILD_DIR)/test_write_paths_asan $(BUILD_DIR)/test_integrity_asan \
-      $(BUILD_DIR)/test_s3_backend_asan $(ASAN_GCS_TESTS) $(BUILD_DIR)/test_time_slice_asan $(BUILD_DIR)/test_branching_asan $(BUILD_DIR)/test_correctness_fixes_asan $(BUILD_DIR)/test_alter_and_types_asan $(BUILD_DIR)/test_daemon_server_asan $(BUILD_DIR)/fuzz_daemon_proto_asan $(BUILD_DIR)/test_replication_asan
+      $(BUILD_DIR)/test_read_paths_asan $(BUILD_DIR)/test_write_paths_asan $(BUILD_DIR)/test_integrity_asan $(BUILD_DIR)/test_ivm_diff_asan \
+      $(BUILD_DIR)/test_s3_backend_asan $(ASAN_GCS_TESTS) $(BUILD_DIR)/test_time_slice_asan $(BUILD_DIR)/test_branching_asan $(BUILD_DIR)/test_correctness_fixes_asan $(BUILD_DIR)/test_alter_and_types_asan $(BUILD_DIR)/test_daemon_server_asan $(BUILD_DIR)/fuzz_daemon_proto_asan $(BUILD_DIR)/fuzz_daemon_raft_asan $(BUILD_DIR)/test_replication_asan \
+      $(BUILD_DIR)/test_hybrid_torture_asan $(BUILD_DIR)/test_code_and_branch_torture_asan $(BUILD_DIR)/test_isolation_ssi_asan $(BUILD_DIR)/test_metamorphic_asan
 
 # UndefinedBehaviorSanitizer static library (`build/ubsan/libsqlite_mvcc.a`)
 $(UBSAN_CORE_OBJ): $(BEDROCK_SRCS) | $(UBSAN_DIR)
@@ -1350,6 +1389,7 @@ test-wasm-sqlite: $(WASM_BIN)
 	node tests/wasm/sqlite-cli-test.mjs $(WASM_BIN)
 	node tests/wasm/agents-demo-test.mjs $(WASM_BIN)
 	node tests/wasm/worker-rpc-test.mjs $(WASM_BIN)
+	node tests/wasm/sqlite-diff-fuzz.mjs $(WASM_BIN)
 
 web: $(WASM_BIN) $(WASM_BEDROCKC)
 	node web/serve.mjs

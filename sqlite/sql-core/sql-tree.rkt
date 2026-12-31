@@ -244,15 +244,13 @@
 
 ;; Each list is built by moving its elements into the final owner.
 ;; The index always refers to the original arena, even for nested lists.
-(define-syntax (copy-pool stx)
-  (syntax-case stx ()
-    [(_ type (item a pool off cnt empty) value)
-     #'(let* ([count : i32 cnt] [start : i32 off] [len (if (> count 0) (zext u64 count) 0)]
-              [items (vec-with-cap #:types (type) len)])
-         (for-index ([i len])
-           (let ([item (ast-entry a pool (+ start (trunc i32 i)) empty)])
-             (vec-push! items value)))
-         (vec-into-boxed-slice items))]))
+(define-syntax-rule (copy-pool type (item a pool off cnt empty) value)
+  (let* ([count : i32 cnt] [start : i32 off] [len (if (> count 0) (zext u64 count) 0)]
+         [items (vec-with-cap #:types (type) len)])
+    (for-index ([i len])
+      (let ([item (ast-entry a pool (+ start (trunc i32 i)) empty)])
+        (vec-push! items value)))
+    (vec-into-boxed-slice items)))
 
 (define-fn (names [a : (Ref SqlAstArena)] [sql : (Ref (Slice u8 n))] [n : u64]
                   [off : i32] [count : i32]) -> (BoxedSlice CString)

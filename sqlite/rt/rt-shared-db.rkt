@@ -784,6 +784,16 @@
       (let-view ([(es en) (bytes-slice et)] [(hs hn) (bytes-slice hb)])
         (rt-head-notify-call! hook (field exp txid) es en (min en 256) hs hn hn)))))
 
+(define-fn (rt-sdb-fire-local-commit-notify! [sdb : (Ref RtSharedDb)] [txid : u64]) -> Unit
+  (var [hook : RtHeadNotifyHook (rt-head-notify-null)])
+  (with-view ([pmu sdb -> obj-policy])
+    (let-view ([pol (mutex-lock-view pmu)])
+      (set! hook (field pol commit-cb))))
+  (when (not (rt-head-notify-present? hook)) (return))
+  (let ([empty (bytes-empty)])
+    (let-view ([(es en) (bytes-slice empty)])
+      (rt-head-notify-call! hook txid es en 0 es en 0))))
+
 (define-fn (rt-sdb-note-local-publish! [sdb : (Ref RtSharedDb)]) -> Unit
   (when (field sdb is-object)
     (with-view ([ls sdb -> obj-last-sync-ms])
@@ -1395,6 +1405,8 @@
                      (!= (with-view ([eng sdb -> engine]) (db-engine-schema-epoch eng))
                          (with-view ([lse sdb -> last-schema-epoch]) (atomic-load lse #:order acquire))))
             (rt-sdb-sync-cow-if-needed! sdb))
+          (when (and (= io-err-rc RT_SQLITE_OK) (> batch-new-ver 0))
+            (rt-sdb-fire-local-commit-notify! sdb batch-new-ver))
           (let-view ([(xs n) (vec-slice batch-slots)])
             (for-index ([i n])
               (let-view ([sh (slice-at xs i)] [sl (shared-deref sh)])
@@ -1527,6 +1539,8 @@
              (!= (with-view ([eng sdb -> engine]) (db-engine-schema-epoch eng))
                  (with-view ([lse sdb -> last-schema-epoch]) (atomic-load lse #:order acquire))))
     (rt-sdb-sync-cow-if-needed! sdb))
+  (when (and (= rc RT_SQLITE_OK) (> new-ver 0))
+    (rt-sdb-fire-local-commit-notify! sdb new-ver))
   (mut-set! out-ver new-ver)
   rc)
 

@@ -7,8 +7,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::explore::index::{in_parallel, DefId, Index, Kind, SourceFile};
+use crate::explore::index::{DefId, Index, Kind, SourceFile};
 use crate::explore::tokens::{List, Node};
+use crate::parallel::in_parallel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Use {
