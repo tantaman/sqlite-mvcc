@@ -12,7 +12,8 @@
   (exports
     (from "sql-branch-api.rkt"
       BrAbiBranchInfo BrAbiSnapshotInfo BrAbiDiffEntry br-rc-to-db-rc br-engine-branch-list!
-      br-engine-snapshot-list! br-engine-diff! br-engine-sweep! br-engine-stats!
+      br-engine-snapshot-list! br-engine-diff! br-engine-diff-roots! br-tx-diff-watched!
+      br-engine-sweep! br-engine-stats!
       br-engine-obj-stats! br-engine-head-snapshot-cstr!)
     (from "sql-branch-merge.rkt"
       BrMergeRowOp BrEvalArgText BrExecSql BrCommitLock BrReloadCatalog BrWallMs BrGetDbErrmsg
@@ -20,7 +21,8 @@
       br-exec-stmt!))
   (entry "sql-branch-api.rkt"
     BrAbiBranchInfo BrAbiSnapshotInfo BrAbiDiffEntry br-rc-to-db-rc br-engine-branch-list!
-    br-engine-snapshot-list! br-engine-diff! br-engine-sweep! br-engine-stats!
+    br-engine-snapshot-list! br-engine-diff! br-engine-diff-roots! br-tx-diff-watched!
+    br-engine-sweep! br-engine-stats!
     br-engine-obj-stats! br-engine-head-snapshot-cstr!)
   (entry "sql-branch-helpers.rkt"
     (opaque BrJsonBuf) (opaque BrOursIndex) br-rc-to-code br-rc-to-msg br-diff-kind-name

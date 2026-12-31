@@ -7,8 +7,7 @@
 ;; `aggregate.brk`, `cte.brk`, `join.brk`, `scans.brk`, `stream.brk`,
 ;; `select.brk`, `explain.brk` (query part), and TVF/`AS OF` in `branch.brk`.
 
-(require (for-syntax racket/base)
-         bedrock/std/vec
+(require bedrock/std/vec
          bedrock/std/cstring
          bedrock/std/optional-box
          bedrock/std/sync
@@ -882,89 +881,91 @@
 ;; 2. Effect-Powered Base & Ordered Plan Drivers (single-handle macros: 0 aliasing)
 ;; ============================================================================
 
-(define-syntax (rt-with-base-plan! stx)
-  (syntax-case stx ()
-    [(_ env tm alias preds np req indexed-by (path ids cnt) body ...)
-     #'(match (rt-env-cat-clone env)
-         [(CatNone)
-          (rt-exec-set-error! env RT_SQLITE_ERROR (bytes-lit "missing table schema"))
-          (field env err)]
-         [(CatSome bp-csh)
-          (let ([bp-pars (shared-clone (field env params))]
-                [bp-dbh (field env db-handle)]
-                [bp-tid (zext u32 (field tm table-id))]
-                [bp-has-ib (not (cstring-null? indexed-by))]
-                [bp-emp-cl (sql-collations)]
-                [bp-emp-b (bytes-empty)])
-            (let-view ([bp-cat (shared-deref bp-csh)] [bp-pv (shared-deref bp-pars)]
-                       [bp-colls (rt-opt-colls-view bp-dbh bp-emp-cl)]
-                       [(bp-ibs bp-ibn) (rt-opt-cstr-view bp-has-ib indexed-by bp-emp-b)])
-              (with-view ([bp-ixs bp-cat -> indexes] [bp-t tm -> owner])
-                (let ([bp-lbl (rt-table-label-cstr bp-t alias)])
-                  (let-view ([(bp-ps bp-pn) (vec-slice bp-pv)])
-                    (let ([bp-ok
-                           (let-view ([bp-pview (rt-predicates-view preds np bp-ps bp-pn bp-lbl bp-colls)])
-                             (handle (sql-base! bp-pview bp-t bp-ixs req bp-ibs bp-ibn)
-                               [(PlanHoisted child) (rt-plan-hoisted? env child)]
-                               [(SourceOuterType child op) (rt-outer-operand-type! env child op)]
-                               [(BoundValue child aff slab cell) (rt-bound-value-resolve! env #t bp-t child aff slab cell)]
-                               [(PrimaryInteger expr value) (rt-primary-integer-resolve! env expr value)]
-                               [(PrimaryRows lo hi) (rt-env-est-pk-range-rows env bp-tid lo hi)]
-                               [(ProbeInfo child facts)
-                                (with-view ([ec env -> exec-cache])
-                                  (let-view ([(xs xn) (optional-box-view ec)])
-                                    (if (= xn 0) #xffffffffffffffff
-                                        (let-view ([c (slice-at xs 0)]) (sql-hoist-in-probe-info c (rt-ref-id child) facts)))))]
-                               [(ProbeImport child probes aff)
-                                (with-view ([ec env -> exec-cache])
-                                  (let-view ([(xs xn) (optional-box-view ec)])
-                                    (and (> xn 0)
-                                         (let-view ([c (slice-at xs 0)]) (sql-hoist-in-probe-import! c (rt-ref-id child) probes aff)))))]
-                               [(ReadIndexSample im stats) (rt-env-get-index-sample-stats! env im stats)]
-                               [(IndexRows id lo hi) (rt-env-est-idx-range-rows env (zext u32 id) lo hi)]
-                               [(TableRows) (rt-env-est-table-rows env tm)]
-                               [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]
-                               [(BaseEmit path ids cnt) body ...]))])
-                      (when (and (not bp-ok) (= (field env err) RT_SQLITE_OK))
-                        (rt-exec-set-error! env RT_SQLITE_TOOBIG (bytes-lit "index key too large")))
-                      (field env err)))))))])]))
+(define-syntax-rule (rt-with-base-plan! env tm alias preds np req indexed-by (path ids cnt) body ...)
+  (match (rt-env-cat-clone env)
+    [(CatNone)
+     (rt-exec-set-error! env RT_SQLITE_ERROR (bytes-lit "missing table schema"))
+     (field env err)]
+    [(CatSome bp-csh)
+     (let ([bp-pars (shared-clone (field env params))]
+           [bp-dbh (field env db-handle)]
+           [bp-tid (zext u32 (field tm table-id))]
+           [bp-has-ib (not (cstring-null? indexed-by))]
+           [bp-emp-cl (sql-collations)]
+           [bp-emp-b (bytes-empty)])
+       (let-view ([bp-cat (shared-deref bp-csh)] [bp-pv (shared-deref bp-pars)]
+                  [bp-colls (rt-opt-colls-view bp-dbh bp-emp-cl)]
+                  [(bp-ibs bp-ibn) (rt-opt-cstr-view bp-has-ib indexed-by bp-emp-b)])
+         (with-view ([bp-ixs bp-cat -> indexes] [bp-t tm -> owner])
+           (let ([bp-lbl (rt-table-label-cstr bp-t alias)])
+             (let-view ([(bp-ps bp-pn) (vec-slice bp-pv)])
+               (let ([bp-ok
+                      (let-view ([bp-pview (rt-predicates-view preds np bp-ps bp-pn bp-lbl bp-colls)])
+                        (handle (sql-base! bp-pview bp-t bp-ixs req bp-ibs bp-ibn)
+                          [(PlanHoisted child) (rt-plan-hoisted? env child)]
+                          [(SourceOuterType child op) (rt-outer-operand-type! env child op)]
+                          [(BoundValue child aff slab cell) (rt-bound-value-resolve! env #t bp-t child aff slab cell)]
+                          [(PrimaryInteger expr value) (rt-primary-integer-resolve! env expr value)]
+                          [(PrimaryRows lo hi) (rt-env-est-pk-range-rows env bp-tid lo hi)]
+                          [(ProbeInfo child facts)
+                           (with-view ([ec env -> exec-cache])
+                             (let-view ([(xs xn) (optional-box-view ec)])
+                               (if (= xn 0) #xffffffffffffffff
+                                   (let-view ([c (slice-at xs 0)]) (sql-hoist-in-probe-info c (rt-ref-id child) facts)))))]
+                          [(ProbeImport child probes aff)
+                           (with-view ([ec env -> exec-cache])
+                             (let-view ([(xs xn) (optional-box-view ec)])
+                               (and (> xn 0)
+                                    (let-view ([c (slice-at xs 0)]) (sql-hoist-in-probe-import! c (rt-ref-id child) probes aff)))))]
+                          [(ReadIndexSample im stats) (rt-env-get-index-sample-stats! env im stats)]
+                          [(IndexRows id lo hi) (rt-env-est-idx-range-rows env (zext u32 id) lo hi)]
+                          [(TableRows) (rt-env-est-table-rows env tm)]
+                          [(SqlCollate a ao an b bo bn cl) (rt-custom-collate-bytes a ao an b bo bn cl)]
+                          [(BaseEmit path ids cnt) body ...]))])
+                 (when (and (not bp-ok) (= (field env err) RT_SQLITE_OK))
+                   (rt-exec-set-error! env RT_SQLITE_TOOBIG (bytes-lit "index key too large")))
+                 (field env err)))))))]))
 
-(define-syntax (rt-with-ordered-plan! stx)
-  (syntax-case stx ()
-    [(_ env tm alias preds np keys req indexed-by
-        ((lim off) lim-body ...)
-        ((path low high ids cnt) emit-body ...))
-     #'(match (rt-env-cat-clone env)
-         [(CatNone) 0]
-         [(CatSome op-csh)
-          (let ([op-pars (shared-clone (field env params))]
-                [op-dbh (field env db-handle)]
-                [op-tid (zext u32 (field tm table-id))]
-                [op-has-ib (not (cstring-null? indexed-by))]
-                [op-emp-cl (sql-collations)]
-                [op-emp-b (bytes-empty)])
-            (let-view ([op-cat (shared-deref op-csh)] [op-pv (shared-deref op-pars)]
-                       [op-colls (rt-opt-colls-view op-dbh op-emp-cl)]
-                       [(op-ibs op-ibn) (rt-opt-cstr-view op-has-ib indexed-by op-emp-b)])
-              (with-view ([op-ixs op-cat -> indexes] [op-t tm -> owner])
-                (let ([op-lbl (rt-table-label-cstr op-t alias)])
-                  (let-view ([(op-ps op-pn) (vec-slice op-pv)])
-                    (let ([op-rc
-                           (let-view ([op-pview (rt-predicates-view preds np op-ps op-pn op-lbl op-colls)])
-                             (handle (sql-ordered! op-pview op-t op-ixs keys req op-ibs op-ibn)
-                               [(PlanHoisted child) (rt-plan-hoisted? env child)]
-                               [(SourceOuterType child op) (rt-outer-operand-type! env child op)]
-                               [(BoundValue child aff slab cell) (rt-bound-value-resolve! env #t op-t child aff slab cell)]
-                               [(PrimaryInteger expr value) (rt-primary-integer-resolve! env expr value)]
-                               [(PrimaryRows lo hi) (rt-env-est-pk-range-rows env op-tid lo hi)]
-                               [(TableRows) (rt-env-est-table-rows env tm)]
-                               [(ReadIndexSample im stats) (rt-env-get-index-sample-stats! env im stats)]
-                               [(IndexRows id lo hi) (rt-env-est-idx-range-rows env (zext u32 id) lo hi)]
-                               [(OrderedLimits lim off) lim-body ...]
-                               [(OrderedEmit path low high ids cnt) emit-body ...]))])
-                      (when (and (< op-rc 0) (= (field env err) RT_SQLITE_OK))
-                        (rt-exec-set-error! env RT_SQLITE_TOOBIG (bytes-lit "index key too large")))
-                      op-rc))))))])]))
+(define-syntax-rule (rt-with-ordered-plan! env tm alias preds np keys req indexed-by
+                      ((lim off) lim-body ...)
+                      ((path low high ids cnt) emit-body ...))
+  (match (rt-env-cat-clone env)
+    [(CatNone) 0]
+    [(CatSome op-csh)
+     (let ([op-pars (shared-clone (field env params))]
+           [op-dbh (field env db-handle)]
+           [op-tid (zext u32 (field tm table-id))]
+           [op-has-ib (not (cstring-null? indexed-by))]
+           [op-emp-cl (sql-collations)]
+           [op-emp-b (bytes-empty)])
+       (let-view ([op-cat (shared-deref op-csh)] [op-pv (shared-deref op-pars)]
+                  [op-colls (rt-opt-colls-view op-dbh op-emp-cl)]
+                  [(op-ibs op-ibn) (rt-opt-cstr-view op-has-ib indexed-by op-emp-b)])
+         (with-view ([op-ixs op-cat -> indexes] [op-t tm -> owner])
+           (let ([op-lbl (rt-table-label-cstr op-t alias)])
+             (let-view ([(op-ps op-pn) (vec-slice op-pv)])
+               (let ([op-rc
+                      (let-view ([op-pview (rt-predicates-view preds np op-ps op-pn op-lbl op-colls)])
+                        (handle (sql-ordered! op-pview op-t op-ixs keys req op-ibs op-ibn)
+                          [(PlanHoisted child) (rt-plan-hoisted? env child)]
+                          [(SourceOuterType child op) (rt-outer-operand-type! env child op)]
+                          [(BoundValue child aff slab cell) (rt-bound-value-resolve! env #t op-t child aff slab cell)]
+                          [(PrimaryInteger expr value) (rt-primary-integer-resolve! env expr value)]
+                          [(PrimaryRows lo hi) (rt-env-est-pk-range-rows env op-tid lo hi)]
+                          [(TableRows) (rt-env-est-table-rows env tm)]
+                          [(ReadIndexSample im stats) (rt-env-get-index-sample-stats! env im stats)]
+                          [(IndexRows id lo hi) (rt-env-est-idx-range-rows env (zext u32 id) lo hi)]
+                          [(OrderedLimits lim off) lim-body ...]
+                          [(OrderedEmit path low high ids cnt) emit-body ...]))])
+                 (when (and (< op-rc 0) (= (field env err) RT_SQLITE_OK))
+                   (rt-exec-set-error! env RT_SQLITE_TOOBIG (bytes-lit "index key too large")))
+                 op-rc))))))]))
+
+;; The planner counts rows without recording a read. Nothing scans a range that it found empty, so
+;; whoever runs such a plan must record it here, or COMMIT misses a row inserted there meanwhile.
+(define-fn (rt-track-empty! [env : (Mut RtExecEnv)] [path : (Ref SqlBasePlan)]) -> Unit
+  (when (and (rt-env-has-tx? env) (= (field path mode) SCAN_MODE_EMPTY))
+    (rt-env-with-tx! env (lambda ([tx : (Mut TxState)]) (sql-track-base! tx path)) (void))))
 
 ;; ============================================================================
 ;; 3. sqlite_master, TVF, AS OF, Hybrid/FTS/Vector Search & Base Table Scans
@@ -1355,8 +1356,7 @@
                      (let-view ([(sps spn) (vec-slice sub-preds)])
                        (var [req : SqlBaseRequest (SqlBaseRequest -1 rmask 0 tid has-ib not-indexed #t #f #f #f)])
                        (rt-with-base-plan! env tm alias sps spn req indexed-by (path ids cnt)
-                         (when (and (rt-env-has-tx? env) (= (field path mode) SCAN_MODE_EMPTY))
-                           (rt-env-with-tx! env (lambda ([tx : (Mut TxState)]) (sql-track-base! tx path)) (void)))
+                         (rt-track-empty! env path)
                          (rt-materialize-base-scan! env tm out-cols sps spn rmask has-hr path ids cnt orows))))]
                   [(SearchGetRow rtid rid buf)
                    (vec-clear! buf)
@@ -1535,8 +1535,7 @@
     (var [req : SqlBaseRequest
            (SqlBaseRequest -1 col-mask 0 tid (not (cstring-null? indexed-by)) not-indexed #t #f #f #f)])
     (let ([rc (rt-with-base-plan! env tm alias preds np req indexed-by (path ids cnt)
-                (when (and (rt-env-has-tx? env) (= (field path mode) SCAN_MODE_EMPTY))
-                  (rt-env-with-tx! env (lambda ([tx : (Mut TxState)]) (sql-track-base! tx path)) (void)))
+                (rt-track-empty! env path)
                 (rt-materialize-base-scan! env tm out-cols preds np col-mask has-hr path ids cnt out-rows))])
       (set-field! out cols out-cols)
       (set-field! out rows out-rows)
@@ -2339,8 +2338,7 @@
                               (let-view ([cbs (sub-slice cba 0 nc-u)])
                                 (ignore
                                   (rt-with-base-plan! env tm (field fi alias) cbs nc-u req (field fi indexed-by) (path ids cnt)
-                                     (when (and (rt-env-has-tx? env) (= (field path mode) SCAN_MODE_EMPTY))
-                                       (rt-env-with-tx! env (lambda ([tx : (Mut TxState)]) (sql-track-base! tx path)) (void)))
+                                     (rt-track-empty! env path)
                                      (with-view ([tcv tcols -> values])
                                        (let-view ([(tcs tcn) (boxed-slice-view tcv)])
                                          (with-view #:mut ([oc out -> cols])
@@ -2701,8 +2699,7 @@
                              (let-view ([fp-s (sub-slice pa-all 0 n-fp)])
                                (ignore
                                  (rt-with-base-plan! env tm0 (field fi alias) fp-s n-fp req (field fi indexed-by) (path ids cnt)
-                                    (when (and (rt-env-has-tx? env) (= (field path mode) SCAN_MODE_EMPTY))
-                                      (rt-env-with-tx! env (lambda ([tx : (Mut TxState)]) (sql-track-base! tx path)) (void)))
+                                    (rt-track-empty! env path)
                                     (with-view ([acv all-cols -> values])
                                       (let-view ([(acs acn) (boxed-slice-view acv)])
                                         (let ([ni2 (min (if (> (field plan items) 0) (zext u64 (field plan items)) 0) in)])
@@ -3778,8 +3775,7 @@
                               (let-view #:mut ([ss (sub-slice sa 0 na-u)])
                                 (ignore
                                   (rt-with-base-plan! env tm (field fi alias) cs nc-u req (field fi indexed-by) (path ids cnt)
-                                    (when (and (rt-env-has-tx? env) (= (field path mode) SCAN_MODE_EMPTY))
-                                      (rt-env-with-tx! env (lambda ([tx : (Mut TxState)]) (sql-track-base! tx path)) (void)))
+                                    (rt-track-empty! env path)
                                     (rt-aggregate-base-scan! env c tm fi tcols cs nc-u as na-u ss agg-mask path ids cnt out)))))))
                         1)))])))))))))) ])))
 
@@ -4107,7 +4103,7 @@
              (rt-env-with-tx! env
                (lambda ([tx : (Mut TxState)])
                  (if wor
-                     (when (>= cid 0) (ignore (handle (tx-idx-count tx (zext u32 cid)) [(TableNotFound) 0])))
+                     (when (>= cid 0) (ignore (tx-idx-count-tracked tx (zext u32 cid))))
                      (ignore (handle (tx-table-count-tracked tx tid) [(TableNotFound) 0]))))
                (void)))
            (return 0))
@@ -4117,8 +4113,7 @@
                                 (field fi not-indexed) #f #t #f #f)])
          (var [used : bool #f])
          (let ([rc (rt-with-base-plan! env tm (field fi alias) pushed np req (field fi indexed-by) (path _ids _cnt)
-                     (when (and record-ssi (rt-env-has-tx? env) (= (field path mode) SCAN_MODE_EMPTY))
-                       (rt-env-with-tx! env (lambda ([tx : (Mut TxState)]) (sql-track-base! tx path)) (void)))
+                     (when record-ssi (rt-track-empty! env path))
                      (mut-set! source (field path source))
                      (set! used (!= (field path mode) SCAN_MODE_EMPTY)))])
            (when (!= rc RT_SQLITE_OK) (return -1))
@@ -6813,6 +6808,7 @@
            [eb     (bytes-empty)])
       (var [req : SqlBaseRequest (SqlBaseRequest -1 mask try-off tid has-ib (field fi not-indexed) #t #f #f #f)])
       (rt-with-base-plan! env tm (field fi alias) terms nt req (field fi indexed-by) (path ids cnt)
+         (rt-track-empty! env path)
          (let-view ([ixs (rt-opt-indexes-view cat-opt emp-ix)]
                     [(im im-found) (rt-cat-index-view cat-opt (field (field path idx) slot) emp-im)]
                     [pv (shared-deref pars-sh)]

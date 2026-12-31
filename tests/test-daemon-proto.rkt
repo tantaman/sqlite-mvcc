@@ -7,6 +7,7 @@
 
 (require racket/bytes
          racket/format
+         racket/math
          bedrock/model/runtime
          bedrock/std/vec
          (only-in "../sqlite/common/bytes.rkt" bytes-empty bytes-len bytes-with-slice)
@@ -41,6 +42,21 @@
 
 (define (vec-ref-at v idx)
   (vec-with-ref v idx (lambda (x) x) #f))
+
+;; The tagged JSON of a value.
+(define (format-val kind fval data)
+  (bytes->racket (daemon-json-format-tagged-val kind 0 fval (mk-bytes data))))
+
+;; The argument in a request with this tagged JSON, or #f if the request is refused.
+(define (parse-val json)
+  (define pp (daemon-parse-execute-json
+               (mk-bytes (bytes-append #"{\"sql\":\"SELECT ?1\",\"args\":[" json #"]}"))))
+  (and (= (br:field-ref pp 'ok) 1)
+       (vec-ref-at (br:field-ref pp 'args) 0)))
+
+;; Eight random bytes as a double, so any exponent, subnormals, infinities and NaNs.
+(define (random-double)
+  (floating-point-bytes->real (apply bytes (for/list ([_ 8]) (random 256)))))
 
 (define (run-daemon-proto-tests)
   (set! pass-count 0)
@@ -298,6 +314,13 @@
     (define fmt-a (daemon-json-format-tagged-val VAL_ARRAY 0 0.0 (mk-bytes #"[1,\"two\",true,null]")))
     (check "format array raw tagged"
            (equal? (bytes->racket fmt-a) #"{\"type\":\"array\",\"value\":[1,\"two\",true,null]}"))
+    (check "format JSON that is not UTF-8"
+           (equal? (format-val VAL_JSON 0.0 #"[\"\303\251\377\",1]") #"{\"type\":\"json\",\"value\":[\"\303\251\357\277\275\",1]}"))
+    (check "format array that is not UTF-8"
+           (equal? (format-val VAL_ARRAY 0.0 #"[\"\355\240\200\"]")
+                   #"{\"type\":\"array\",\"value\":[\"\357\277\275\357\277\275\357\277\275\"]}"))
+    (check "quote a name that is not UTF-8"
+           (equal? (bytes->racket (daemon-json-quote-bytes (mk-bytes #"a\377\"\303"))) #"\"a\357\277\275\\\"\357\277\275\""))
     (define rich-json
       #"{\"sql\":\"SELECT ?1, ?2, ?3, ?4, ?5\",\"args\":[{\"type\":\"boolean\",\"value\":true},{\"type\":\"boolean\",\"value\":false},{\"type\":\"uuid\",\"value\":\"550e8400-e29b-41d4-a716-446655440000\"},{\"type\":\"json\",\"value\":{\"k\":[1,true]}},{\"type\":\"array\",\"value\":[10,\"hi\",false]}]}")
     (define pp-rich (daemon-parse-execute-json (mk-bytes rich-json)))
@@ -316,7 +339,64 @@
                         #"{\"k\":[1,true]}")
                 (= (br:field-ref (vec-ref-at (br:field-ref pp-rich 'args) 4) 'kind) VAL_ARRAY)
                 (equal? (bytes->racket (br:field-ref (vec-ref-at (br:field-ref pp-rich 'args) 4) 'data))
-                        #"[10,\"hi\",false]")))))
+                        #"[10,\"hi\",false]"))))
+
+  (printf "--- Exact REAL & TEXT Values ---\n")
+  (let ()
+    (define (check-real name d json)
+      (define tagged (bytes-append #"{\"type\":\"float\",\"value\":" json #"}"))
+      (define back (parse-val tagged))
+      (check (format "format ~a" name) (equal? (format-val VAL_FLOAT d #"") tagged)
+             (format "~a" (format-val VAL_FLOAT d #"")))
+      (check (format "parse ~a" name)
+             (and back (= (br:field-ref back 'kind) VAL_FLOAT) (eqv? (br:field-ref back 'fval) d))))
+    (check-real "0.1+0.2" (+ 0.1 0.2) #"0.30000000000000004")
+    (check-real "0.1" 0.1 #"0.1")
+    (check-real "3.25" 3.25 #"3.25")
+    (check-real "a whole number" 1.0 #"1.0")
+    (check-real "1.0/3" (/ 1.0 3) #"0.3333333333333333")
+    (check-real "the largest double" 1.7976931348623157e308 #"1.7976931348623157e+308")
+    (check-real "the smallest double" 5e-324 #"4.94065645841247e-324")
+    (check-real "0.0" 0.0 #"0.0")
+    (check-real "-0.0" -0.0 #"-0.0")
+    (check-real "Infinity" +inf.0 #"\"Infinity\"")
+    (check-real "-Infinity" -inf.0 #"\"-Infinity\"")
+    (check "NaN is null" (equal? (format-val VAL_FLOAT +nan.0 #"") #"{\"type\":\"null\"}"))
+    (check "no other string is a float"
+           (not (or (parse-val #"{\"type\":\"float\",\"value\":\"NaN\"}")
+                    (parse-val #"{\"type\":\"float\",\"value\":\"0.5\"}")
+                    (parse-val #"{\"type\":\"float\",\"value\":\"infinity\"}"))))
+    (check "the shortest spelling of the smallest double"
+           (eqv? (br:field-ref (parse-val #"{\"type\":\"float\",\"value\":5e-324}") 'fval) 5e-324))
+
+    ;; Racket reads the digits independently of the daemon's own parser.
+    (define seed 20261226)
+    (random-seed seed)
+    (define changed
+      (for*/list ([_ 300]
+                  [d (in-value (random-double))]
+                  #:unless (or (nan? d) (infinite? d))
+                  [tagged (in-value (format-val VAL_FLOAT d #""))]
+                  [digits (in-value (cadr (regexp-match #rx#"\"value\":(.*)}$" tagged)))]
+                  #:unless (and (eqv? (exact->inexact (string->number (bytes->string/latin-1 digits) 10 'read 'decimal-as-exact)) d)
+                                (eqv? (br:field-ref (parse-val tagged) 'fval) d)))
+        d))
+    (check "random doubles keep all their bits" (null? changed) (format "seed ~a: ~a" seed changed))
+
+    (define (check-text name data tagged)
+      (define back (parse-val tagged))
+      (check (format "format ~a" name) (equal? (format-val VAL_TEXT 0.0 data) tagged)
+             (format "~a" (format-val VAL_TEXT 0.0 data)))
+      (check (format "parse ~a" name)
+             (and back (= (br:field-ref back 'kind) VAL_TEXT) (equal? (bytes->racket (br:field-ref back 'data)) data))))
+    (check-text "UTF-8 with a NUL" #"\303\251\0\360\237\230\200" #"{\"type\":\"text\",\"value\":\"\303\251\\u0000\360\237\230\200\"}")
+    (check-text "text that is not UTF-8" #"\377" #"{\"type\":\"text\",\"base64\":\"/w==\"}")
+    (check-text "char(0xD800)" #"\355\240\200" #"{\"type\":\"text\",\"base64\":\"7aCA\"}")
+    (check-text "an unfinished character" #"abcdefgh\303" #"{\"type\":\"text\",\"base64\":\"YWJjZGVmZ2jD\"}")
+    (check "text needs its value or valid base64"
+           (not (or (parse-val #"{\"type\":\"text\"}")
+                    (parse-val #"{\"type\":\"text\",\"base64\":\"*\"}")
+                    (parse-val #"{\"type\":\"text\",\"base64\":1}"))))))
 
 (module+ main
   (define-values (p f) (run-daemon-proto-tests))

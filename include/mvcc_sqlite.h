@@ -1339,6 +1339,45 @@ int db_engine_diff(db_engine *engine,
                    db_diff_cb cb, void *user_data,
                    db_diff_stats *out_stats);
 
+/* =========================================================================
+ * Pinned-Root MVCC Diff & Snapshot Read API (Delta-over-MVCC IVM)
+ *
+ * Works across :memory:, POSIX CoW, and S3/R2 object storage without needing
+ * named branches or snapshots.
+ * ========================================================================= */
+
+typedef struct db_root_pin db_root_pin;
+
+/* Wait-free pin of the engine's current committed `DbRoot` snapshot (GC/VACUUM safe). */
+int db_engine_pin_current_root(db_engine *engine, db_root_pin **out_pin);
+uint64_t db_root_pin_txid(const db_root_pin *pin);
+uint64_t db_root_pin_lineage(const db_root_pin *pin);
+void db_root_pin_release(db_root_pin *pin);
+
+/* Compute O(changed-pages) CoW B+Tree structural diff between two pinned roots (`pin_a -> pin_b`). */
+int db_engine_diff_pins(db_engine *engine,
+                        const db_root_pin *pin_a,
+                        const db_root_pin *pin_b,
+                        int flags,
+                        db_diff_cb cb, void *user_data,
+                        db_diff_stats *out_stats);
+
+/* Open a read-only `db_conn` whose active transaction is pinned directly to `pin`.
+ * Call `db_conn_close(conn)` when done; remains valid even if `pin` is released earlier. */
+int db_conn_open_pinned(db_engine *engine,
+                        db_worker *worker,
+                        const db_root_pin *pin,
+                        db_conn **out_conn);
+
+/* Diff an active read-write transaction's staged writes against its base snapshot
+ * before `db_commit`. Filters to `table_names[0..table_count)` when `table_count > 0`
+ * (or emits all dirty user tables when `table_count == 0`). */
+int db_tx_diff_watched(db_conn *conn,
+                       const char *const *table_names,
+                       size_t table_count,
+                       db_diff_cb cb, void *user_data,
+                       db_diff_stats *out_stats);
+
 /* Branch-safe two-phase GC sweep across "main" + all registered branches & snapshots.
  * `grace_ttl_ms < 0` uses the registry default (15 min); `>= 0` overrides the grace window
  * (`0` sweeps immediately when caller guarantees no concurrent `create_branch` / remote readers). */

@@ -216,7 +216,7 @@ Every value has one owner, and a borrow is a way of passing an argument, not a t
 | `[x : (Ref t)]` | Shared borrow | Read | Uses `x` as before |
 | `[x : (Mut t)]` | Exclusive borrow | Read and write | Uses `x` as before and sees the writes |
 
-**Plain data and resources.** A type built only from integers, arrays and plain structs is plain data and copies freely. A struct declared with `#:drop f` is a resource: it can be moved but not copied, and if it is still owned when its scope ends the compiler calls `f`. That happens on every exit path, aborts included. `(defer cleanup body)` covers cleanups that need more than the value itself.
+**Plain data and resources.** A type built only from integers, arrays and plain structs is plain data and copies freely. A struct declared with `#:drop f` is a resource: it can be moved but not copied, and if it is still owned when its scope ends the compiler calls `f`. That happens on every exit path, aborts included. `f` must be a `define-fn` that takes only a `(Mut S)`, where `S` is the struct, returns Unit and has no `#:requires`. `(defer cleanup body)` covers cleanups that need more than the value itself.
 
 **Second-class values.** Borrows, slices and closures can be bound and passed down as arguments. They cannot be returned, stored in a struct field, or captured by anything that outlives their scope. Because they only travel downward, their lifetime is the enclosing lexical scope and the kernel needs no lifetime variables.
 

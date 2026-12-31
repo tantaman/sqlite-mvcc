@@ -17,6 +17,7 @@ mod lsp;
 mod macros;
 mod mvcc_ffi;
 mod package;
+mod parallel;
 mod prop_runner;
 mod sexpr;
 mod sha256;
@@ -32,11 +33,12 @@ use crate::abi::codegen::{emit_abi_llvm, generate_abi_c_header, EmitOptions};
 use crate::abi::parse::{parse_abi_program, AbiProgram};
 use crate::cache::{
     cached_clang_version, compile_objects_parallel, hash_c_file_with_includes, object_cache_key,
-    resolve_cache_dir, CompileJob, CompileSource,
+    resolve_cache_dir, CompileJob, CompileSource, ObjectCache,
 };
 use crate::kernel::check_cache::CheckSession;
 use crate::kernel::runtime::{emit_all_c_runtime_source, is_runtime_symbol};
 use crate::kernel::smt::SmtStats;
+use crate::kernel::specialize::SpecSettings;
 use crate::target::{find_clang, find_exe, resolve_target, BuildTarget, NO_DFA_JUMP_THREADING};
 
 #[derive(Default)]
@@ -1244,6 +1246,12 @@ fn resolve_proof_cache_dir(entry: &Path, enabled: bool) -> Option<PathBuf> {
     Some(root.join(".bedrock-proof-cache"))
 }
 
+fn print_backend_timings(built: &crate::kernel::backend::Built) {
+    let (fns, units) = (built.core_fns, built.units.len());
+    println!("  lower:       {:.2} ms ({} of {fns} functions)", built.lower_ms, built.lowered);
+    println!("  llvm-emit:   {:.2} ms ({} of {units} units)", built.emit_ms, built.written);
+}
+
 fn print_check_timings(t: &crate::kernel::CheckTimings, spec_ms: f64) {
     println!("  parse:       {:.2} ms", t.parse_ms);
     println!("  elaborate:   {:.2} ms", t.elaborate_ms);
@@ -1283,7 +1291,16 @@ fn print_checked(
                     ("cache", crate::json::Json::Int(smt.tier2_cache_hits as i64)),
                     ("z3", crate::json::Json::Int(smt.tier3_z3_calls as i64)),
                     ("trapped", crate::json::Json::Int(smt.trapped as i64)),
-                    ("rlimit", crate::json::Json::Int(smt.rlimit as i64)),
+                    (
+                        "rlimit",
+                        crate::json::Json::Int(
+                            (if smt.rlimit != 0 {
+                                smt.rlimit
+                            } else {
+                                a.rlimit.unwrap_or(5_000_000)
+                            }) as i64,
+                        ),
+                    ),
                 ]),
             ),
             (
@@ -1376,12 +1393,31 @@ fn check_importers(a: &BuildArgs, session: &mut CheckSession) -> Result<(), Stri
     Err(format!("{}\n{}", errors.join("\n"), summary))
 }
 
+fn spec_settings<'a>(
+    a: &BuildArgs,
+    target: &BuildTarget,
+    proof_cache_dir: Option<&'a Path>,
+) -> SpecSettings<'a> {
+    let unknown_trap = a.unknown_mode == "trap";
+    SpecSettings {
+        pointer_size: target.pointer_size,
+        checked: a.checked || unknown_trap,
+        unknown_trap,
+        proof_cache_dir,
+        rlimit: a.rlimit.unwrap_or(5_000_000),
+        max_specializations: a.max_specializations,
+        unlimited: a.unlimited_specializations,
+        checking: a.cmd == "check",
+    }
+}
+
 fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
-    use crate::kernel::check_cache::{CheckReport, EntryCheck, ProgramSettings};
-    use crate::kernel::llvm_emit::{emit_core_prog_llvm, LlvmEmitOptions};
-    use crate::kernel::lower::{lower_to_core_ir, LowerOptions};
+    use crate::kernel::check_cache::{CheckReport, EntryCheck, Want};
+    use crate::kernel::backend::{build_units, prefetch_kept, BackendOptions};
+    use crate::kernel::llvm_emit::LlvmEmitOptions;
+    use crate::kernel::lower::LowerOptions;
     use crate::kernel::runtime::{emit_c_runtime_source, generate_audit_report, generate_c_header};
-    use crate::kernel::specialize::specialize_program_with_limits;
+    use crate::kernel::specialize::specialize_program;
     use crate::kernel::{check_program, CheckOptions};
 
     let t_total = Instant::now();
@@ -1399,32 +1435,126 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
     };
 
     let uses_proof_db = std::env::var("BEDROCK_PROOF_DB").is_ok_and(|v| !v.trim().is_empty());
+    let want = match a.cmd.as_str() {
+        "build" | "profile" => Want::Program,
+        _ if a.list_spec_fns => Want::Names,
+        _ => Want::Nothing,
+    };
+    // A build repeats only what an edit affects, but what it keeps of the rest does not say
+    // which obligations are trapped.
+    let is_incremental = match want {
+        Want::Program => !unknown_trap,
+        Want::Names | Want::Nothing => a.cmd == "check",
+    };
+    let settings = spec_settings(a, &tgt, proof_cache.as_deref());
     let mut session = None;
-    if a.cmd == "check" && a.cache && !a.list_spec_fns && !uses_proof_db {
-        let program = ProgramSettings {
-            pointer_size: tgt.pointer_size,
-            checked: a.checked,
-            max_specializations: a.max_specializations,
-            unlimited_specializations: a.unlimited_specializations,
+    if is_incremental && a.cache && !uses_proof_db {
+        session = CheckSession::new(&a.entry, &check_opts, settings);
+    }
+    let build_cfg = if want == Want::Program {
+        let opt_level = if let Some(ref o) = a.opt_level {
+            o.clone()
+        } else if a.dev {
+            if std::env::var("BEDROCK_DEV_O0").as_deref() == Ok("1") {
+                "-O0".to_string()
+            } else {
+                "-O1".to_string()
+            }
+        } else {
+            "-O3".to_string()
         };
-        session = CheckSession::new(&a.entry, &check_opts, program);
+        let force_whole = a.whole_program && (!a.dev || a.lto.is_some());
+        let inline_small_limit = a.inline_small_limit.unwrap_or_else(|| {
+            if matches!(opt_level.as_str(), "-O2" | "-O3") {
+                if a.lto.is_some() { 28 } else { 96 }
+            } else {
+                0
+            }
+        });
+        let default_cgu_fns = if a.dev { 80 } else { 240 };
+        let max_fns_per_cgu = a.max_fns_per_cgu.unwrap_or(default_cgu_fns).max(1);
+        let (base_flags, obj_flags, cache_key_flags) = build_clang_flags(a, &tgt, &opt_level)?;
+        let objects = ObjectCache {
+            dir: resolve_cache_dir(Some(&a.entry), a.cache),
+            clang_version: cached_clang_version(&clang)?,
+            flags: cache_key_flags,
+        };
+        Some((
+            force_whole,
+            inline_small_limit,
+            max_fns_per_cgu,
+            base_flags,
+            obj_flags,
+            objects,
+        ))
+    } else {
+        None
+    };
+    let mut prefetched_kept: Option<(PathBuf, crate::parallel::Background<Option<crate::kernel::backend::Kept>>)> = None;
+    if let Some((force_whole, inline_small_limit, max_fns_per_cgu, _, _, ref objects)) = build_cfg {
+        if objects.dir.is_some() {
+            if let Some(s) = &mut session {
+                let entry_mod_path = s.entry_path();
+                let symbol_prefix = if a.external_runtime && !force_whole {
+                    let root_dir = crate::expand::find_repo_root(&a.entry);
+                    let rel = Path::new(&entry_mod_path)
+                        .strip_prefix(&root_dir)
+                        .unwrap_or_else(|_| Path::new(&entry_mod_path));
+                    let h = crate::sha256::sha256_hex(rel.to_string_lossy().as_bytes());
+                    Some(format!("r{}_", &h[..8]))
+                } else {
+                    None
+                };
+                let lower_opts_pre = LowerOptions {
+                    checked: a.checked,
+                    static_cpu_features: tgt.static_cpu_features,
+                    possible_cpu_features: Some(tgt.possible_cpu_features),
+                    trapped_obls: Vec::new(),
+                };
+                let emit_opts_pre = LlvmEmitOptions {
+                    debug: a.debug,
+                    ub_attrs: a.ub_attrs && !unknown_trap,
+                    frame_pointers: a.frame_pointers,
+                    sanitize: a.sanitize.clone(),
+                    static_cpu_features: tgt.static_cpu_features,
+                    whole_program: force_whole,
+                    max_fns_per_cgu,
+                    inline_small_limit,
+                    symbol_prefix,
+                    coverage_guided: false,
+                };
+                let ObjectCache { clang_version, flags, .. } = objects;
+                let key_settings = (&tgt, &lower_opts_pre, &emit_opts_pre, clang_version, flags);
+                let file = s.output_file(&format!("{key_settings:?}"));
+                prefetched_kept = Some((file.clone(), prefetch_kept(file)));
+            }
+        }
     }
     let mut session_artifacts = None;
+    let mut respecialized = None;
     if let Some(s) = &mut session {
-        match s.check_entry()? {
+        match s.check_entry(want)? {
             EntryCheck::Passed(report) => {
-                let CheckReport { modules, unchanged, spec_fns, stats } = report;
-                if a.json {
-                    check_importers(a, s)?;
+                if let Some(program) = s.program.take() {
+                    respecialized = Some((s.entry_path(), program, report, s.timings.clone()));
+                } else {
+                    let CheckReport { modules, unchanged, spec_fns, stats, spec_ms } = report;
+                    if a.list_spec_fns {
+                        s.spec_fns.iter().for_each(|name| println!("{name}"));
+                        return Ok(());
+                    }
+                    if a.json {
+                        check_importers(a, s)?;
+                        print_checked(a, modules, unchanged, spec_fns, &stats, t_total);
+                        return Ok(());
+                    }
                     print_checked(a, modules, unchanged, spec_fns, &stats, t_total);
-                    return Ok(());
+                    if a.profile {
+                        println!("Phase Timings:");
+                        print_check_timings(&s.timings, spec_ms);
+                    }
+                    return check_importers(a, s);
                 }
-                print_checked(a, modules, unchanged, spec_fns, &stats, t_total);
-                if a.profile {
-                    println!("Phase Timings:");
-                    print_check_timings(&s.timings, 0.0);
-                }
-                return check_importers(a, s);
             }
             EntryCheck::NeedsWholeProgram => {
                 if let Some((ep, arts, unchanged)) = s.take_artifacts() {
@@ -1435,71 +1565,72 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         }
     }
 
-    let (entry_mod_path, arts, ctimings, unchanged_count) =
-        if let Some((ep, arts, unchanged, ct)) = session_artifacts {
-            (ep, arts, ct, unchanged)
-        } else if a.cache {
-            if let Ok(proof_db_uri) = std::env::var("BEDROCK_PROOF_DB") {
-                let trimmed = proof_db_uri.trim();
-                if !trimmed.is_empty() {
-                    let pdb = crate::codedb::open_shared_proof_db(trimmed)?;
+    // The process exits soon after this function returns, so don't spend a second or more
+    // freeing the whole program's trees one node at a time.
+    use std::mem::ManuallyDrop;
+    let _saves = session.as_mut().map(|s| std::mem::take(&mut s.saves));
+    let mut session = ManuallyDrop::new(session);
+    let mut trapped_obls = Vec::new();
+    let solver_ver;
+    let (entry_mod_path, spec_prog, all_smt, ctimings, module_count, unchanged_count, spec_ms);
+    let is_respecialized = respecialized.is_some();
+    if let Some((entry, (program, solver), report, timings)) = respecialized {
+        entry_mod_path = entry;
+        solver_ver = solver;
+        spec_prog = ManuallyDrop::new(program);
+        all_smt = report.stats;
+        ctimings = timings;
+        module_count = report.modules;
+        unchanged_count = report.unchanged;
+        spec_ms = report.spec_ms;
+    } else {
+        let arts;
+        (entry_mod_path, arts, ctimings, unchanged_count) =
+            if let Some((ep, arts, unchanged, ct)) = session_artifacts {
+                (ep, arts, ct, unchanged)
+            } else {
+                let (ep, arts, ct) = if a.cache && uses_proof_db {
+                    let proof_db_uri = std::env::var("BEDROCK_PROOF_DB").unwrap_or_default();
+                    let pdb = crate::codedb::open_shared_proof_db(proof_db_uri.trim())?;
                     let mut store = crate::codedb::load_proof_store_from_db(&pdb, false)?;
-                    let (ep, arts, ct) = crate::kernel::check_program_with_store(
+                    let checked = crate::kernel::check_program_with_store(
                         &a.entry,
                         &check_opts,
                         Some(&mut store),
                     )?;
                     let _ = crate::codedb::flush_proof_store_to_db(&pdb, &store);
-                    let unchanged = ct.cached_modules;
-                    (ep, arts, ct, unchanged)
+                    checked
                 } else {
-                    let (ep, arts, ct) = check_program(&a.entry, &check_opts)?;
-                    let unchanged = ct.cached_modules;
-                    (ep, arts, ct, unchanged)
-                }
-            } else {
-                let (ep, arts, ct) = check_program(&a.entry, &check_opts)?;
+                    check_program(&a.entry, &check_opts)?
+                };
                 let unchanged = ct.cached_modules;
                 (ep, arts, ct, unchanged)
-            }
-        } else {
-            let (ep, arts, ct) = check_program(&a.entry, &check_opts)?;
-            let unchanged = ct.cached_modules;
-            (ep, arts, ct, unchanged)
-        };
+            };
+        let arts = ManuallyDrop::new(arts);
+        module_count = arts.len();
 
-    // The process exits soon after this function returns, so don't spend a second or more
-    // freeing the whole program's trees one node at a time.
-    let arts = std::mem::ManuallyDrop::new(arts);
+        // Always run specialization so `check` ALSO verifies deferred `sizeof` obligations
+        // (target pointer size!), polymorphic recursion, and whole-program `with-epoch` safety!
+        let t_spec = Instant::now();
+        let (program, def_stats, solver, trapped_deferred) =
+            specialize_program(&entry_mod_path, &arts, &settings)?;
+        spec_prog = ManuallyDrop::new(program);
+        solver_ver = solver;
+        spec_ms = t_spec.elapsed().as_secs_f64() * 1000.0;
+        let mut stats = ctimings.smt_stats.clone();
+        stats.merge(&def_stats);
+        all_smt = stats;
 
-    // Always run specialization so `check` ALSO verifies deferred `sizeof` obligations
-    // (target pointer size!), polymorphic recursion, and whole-program `with-epoch` safety!
-    let t_spec = Instant::now();
-    let (spec_prog, def_stats, solver_ver, trapped_deferred) = specialize_program_with_limits(
-        &entry_mod_path,
-        &arts,
-        tgt.pointer_size,
-        a.checked || unknown_trap,
-        unknown_trap,
-        proof_cache.as_deref(),
-        rlimit,
-        a.max_specializations,
-        a.unlimited_specializations,
-    )?;
-    let spec_prog = std::mem::ManuallyDrop::new(spec_prog);
-    let spec_ms = t_spec.elapsed().as_secs_f64() * 1000.0;
-    let mut all_smt = ctimings.smt_stats.clone();
-    all_smt.merge(&def_stats);
-
-    let mut trapped_obls = Vec::new();
-    for art in arts.iter() {
-        for o in &art.checked_obls {
-            if o.outcome == crate::kernel::ast::ObligationOutcome::Trapped {
-                trapped_obls.push(o.clone());
-            }
+        let trapped = arts
+            .iter()
+            .flat_map(|art| &art.checked_obls)
+            .filter(|o| o.outcome == crate::kernel::ast::ObligationOutcome::Trapped);
+        trapped_obls.extend(trapped.cloned());
+        trapped_obls.extend(trapped_deferred);
+        if let (Some(s), "check", false) = (&mut *session, a.cmd.as_str(), a.list_spec_fns) {
+            s.record_program(spec_prog.fns.len(), &def_stats);
         }
     }
-    trapped_obls.extend(trapped_deferred);
 
     if a.cmd == "check" {
         if a.list_spec_fns {
@@ -1509,20 +1640,18 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
             return Ok(());
         }
         if a.json {
-            if let Some(s) = &mut session {
-                s.record_program(spec_prog.fns.len(), &def_stats);
+            if let Some(s) = &mut *session {
                 check_importers(a, s)?;
             }
-            print_checked(a, arts.len(), unchanged_count, spec_prog.fns.len(), &all_smt, t_total);
+            print_checked(a, module_count, unchanged_count, spec_prog.fns.len(), &all_smt, t_total);
             return Ok(());
         }
-        print_checked(a, arts.len(), unchanged_count, spec_prog.fns.len(), &all_smt, t_total);
+        print_checked(a, module_count, unchanged_count, spec_prog.fns.len(), &all_smt, t_total);
         if a.profile {
             println!("Phase Timings:");
             print_check_timings(&ctimings, spec_ms);
         }
-        if let Some(s) = &mut session {
-            s.record_program(spec_prog.fns.len(), &def_stats);
+        if let Some(s) = &mut *session {
             check_importers(a, s)?;
         }
         return Ok(());
@@ -1538,26 +1667,15 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let opt_level = if let Some(ref o) = a.opt_level {
-        o.clone()
-    } else if a.dev {
-        if std::env::var("BEDROCK_DEV_O0").as_deref() == Ok("1") {
-            "-O0".to_string()
-        } else {
-            "-O1".to_string()
-        }
-    } else {
-        "-O3".to_string()
-    };
+    let (
+        force_whole,
+        inline_small_limit,
+        max_fns_per_cgu,
+        base_flags,
+        obj_flags,
+        objects,
+    ) = build_cfg.expect("build_cfg initialized for build/profile commands");
 
-    let force_whole = a.whole_program && (!a.dev || a.lto.is_some());
-    let inline_small_limit = a.inline_small_limit.unwrap_or_else(|| {
-        if matches!(opt_level.as_str(), "-O2" | "-O3") {
-            if a.lto.is_some() { 28 } else { 96 }
-        } else {
-            0
-        }
-    });
     let has_trapped = !trapped_obls.is_empty();
     let lower_opts = LowerOptions {
         checked: a.checked,
@@ -1565,10 +1683,6 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         possible_cpu_features: Some(tgt.possible_cpu_features),
         trapped_obls,
     };
-    let t_lower = Instant::now();
-    let core_prog = lower_to_core_ir(&spec_prog, &tgt, &lower_opts)?;
-    let lower_ms = t_lower.elapsed().as_secs_f64() * 1000.0;
-
     let symbol_prefix = if a.external_runtime && !force_whole {
         let root_dir = crate::expand::find_repo_root(&a.entry);
         let rel = Path::new(&entry_mod_path)
@@ -1587,26 +1701,58 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         sanitize: a.sanitize.clone(),
         static_cpu_features: tgt.static_cpu_features,
         whole_program: force_whole,
-        max_fns_per_cgu: a.max_fns_per_cgu.unwrap_or(240).max(1),
+        max_fns_per_cgu,
         inline_small_limit,
         symbol_prefix,
         coverage_guided: false,
     };
 
-    let t_emit = Instant::now();
-    let emitted = emit_core_prog_llvm(&core_prog, &tgt, &emit_opts)?;
-    let emit_ms = t_emit.elapsed().as_secs_f64() * 1000.0;
+    let kept = match &mut *session {
+        Some(s) if is_respecialized && objects.dir.is_some() => {
+            let ObjectCache { clang_version, flags, .. } = &objects;
+            let settings = (&tgt, &lower_opts, &emit_opts, clang_version, flags);
+            Some(s.output_file(&format!("{settings:?}")))
+        }
+        _ => None,
+    };
+    let matching_prefetch = match (kept.as_ref(), prefetched_kept) {
+        (Some(k), Some((pk, bg))) if *k == pk => Some(bg),
+        _ => None,
+    };
+    let backend = BackendOptions {
+        target: &tgt,
+        lower: lower_opts,
+        emit: emit_opts,
+        kept: kept.as_deref(),
+        prefetched_kept: matching_prefetch,
+        all_texts: a.emit_cgus_dir.is_some(),
+        whole_text: a.emit_ll.is_some(),
+    };
+    let mut built = build_units(&spec_prog, backend, &objects)?;
 
     if let Some(ref cgu_dir) = a.emit_cgus_dir {
         std::fs::create_dir_all(cgu_dir).map_err(|e| e.to_string())?;
-        for (idx, cgu) in emitted.cgus.iter().enumerate() {
-            let safe_id: String = cgu
+        let mut emitted: HashSet<std::ffi::OsString> = HashSet::with_capacity(built.units.len());
+        for (idx, unit) in built.units.iter().enumerate() {
+            let safe_id: String = unit
                 .id
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
                 .collect();
-            let p = cgu_dir.join(format!("{:04}_{}.ll", idx, safe_id));
-            write_file_if_changed(&p, &cgu.ir)?;
+            let fname = format!("{:04}_{}.ll", idx, safe_id);
+            let p = cgu_dir.join(&fname);
+            write_file_if_changed(&p, unit.text.as_deref().unwrap_or_default())?;
+            emitted.insert(std::ffi::OsString::from(fname));
+        }
+        if let Ok(entries) = std::fs::read_dir(cgu_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|e| e == "ll")
+                    && !emitted.contains(&entry.file_name())
+                {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
         }
         if a.output.is_none() {
             return Ok(());
@@ -1619,20 +1765,19 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         println!("==============================================");
         println!("Phase Timings:");
         print_check_timings(&ctimings, spec_ms);
-        println!("  lower:       {:.2} ms", lower_ms);
-        println!("  llvm-emit:   {:.2} ms", emit_ms);
+        print_backend_timings(&built);
         println!("  total:       {:.2} ms", total_ms);
         println!();
         println!("Program Scale:");
         println!(
             "  modules: {} ({} checked, {} cached) | spec fns: {} | core fns: {} | CGUs: {} | LLVM IR lines: {}",
-            arts.len(),
+            module_count,
             ctimings.checked_modules,
             ctimings.cached_modules,
             spec_prog.fns.len(),
-            core_prog.fns.len(),
-            emitted.cgus.len(),
-            emitted.total_ir_lines
+            built.core_fns,
+            built.units.len(),
+            built.ir_lines
         );
         let z3_total = all_smt.tier2_cache_hits + all_smt.tier3_z3_calls;
         let hit_pct = if z3_total == 0 {
@@ -1647,7 +1792,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
             all_smt.tier2_cache_hits,
             all_smt.tier3_z3_calls,
             all_smt.trapped,
-            all_smt.rlimit
+            if all_smt.rlimit != 0 { all_smt.rlimit } else { rlimit }
         );
         println!(
             "  Proof cache hit rate: {:.1}% ({}/{})",
@@ -1672,7 +1817,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
     }
 
     if let Some(rt_syms_path) = &a.emit_rt_syms {
-        let mut syms: Vec<&str> = emitted
+        let mut syms: Vec<&str> = built
             .needed_runtime_syms
             .iter()
             .map(|s| s.as_str())
@@ -1686,64 +1831,37 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         write_file_if_changed(rt_syms_path, &body)?;
     }
 
-    if let Some(ll_path) = &a.emit_ll {
-        if emitted.cgus.len() == 1 {
-            write_file_if_changed(ll_path, &emitted.cgus[0].ir)?;
-        } else {
-            let mut mono_opts = emit_opts.clone();
-            mono_opts.whole_program = true;
-            let mono = emit_core_prog_llvm(&core_prog, &tgt, &mono_opts)?;
-            write_file_if_changed(ll_path, &mono.cgus[0].ir)?;
-        }
+    if let (Some(ll_path), Some(text)) = (&a.emit_ll, &built.whole_text) {
+        write_file_if_changed(ll_path, text)?;
     }
 
     let t_clang = Instant::now();
-    let clang_ver = cached_clang_version(&clang)?;
-    let cache_dir = resolve_cache_dir(Some(&a.entry), a.cache);
-    let (base_flags, obj_flags, cache_key_flags) = build_clang_flags(a, &tgt, &opt_level)?;
-
     let rt_c = if a.external_runtime {
         None
     } else {
-        emit_c_runtime_source(&emitted.needed_runtime_syms)
+        emit_c_runtime_source(&built.needed_runtime_syms)
     };
     let has_c_units = rt_c.is_some() || !a.extra_c.is_empty();
 
-    let emitted_cgu_count = emitted.cgus.len();
-    let mut jobs = Vec::with_capacity(emitted_cgu_count + a.extra_c.len() + 1);
-    for cgu in emitted.cgus {
-        let key = cache_dir
-            .as_ref()
-            .map(|_| object_cache_key(&clang_ver, "ll", &cache_key_flags, cgu.ir.as_bytes()));
-        jobs.push(CompileJob {
-            key,
-            source: CompileSource::InMemory {
-                ext: "ll",
-                content: cgu.ir,
-            },
-            flags: obj_flags.clone(),
-        });
+    let unit_count = built.units.len();
+    let mut jobs = Vec::with_capacity(unit_count + a.extra_c.len() + 1);
+    for unit in &mut built.units {
+        let source = match unit.text.take() {
+            Some(content) => CompileSource::InMemory { ext: "ll", content },
+            None => CompileSource::Cached,
+        };
+        jobs.push(CompileJob { key: unit.object.take(), source, flags: obj_flags.clone() });
     }
-    if let Some(rt_src) = rt_c {
-        let key = cache_dir
-            .as_ref()
-            .map(|_| object_cache_key(&clang_ver, "c", &cache_key_flags, rt_src.as_bytes()));
+    if let Some(content) = rt_c {
         jobs.push(CompileJob {
-            key,
-            source: CompileSource::InMemory {
-                ext: "c",
-                content: rt_src,
-            },
+            key: objects.key("c", content.as_bytes()),
+            source: CompileSource::InMemory { ext: "c", content },
             flags: obj_flags.clone(),
         });
     }
     for cf in &a.extra_c {
-        let key = cache_dir.as_ref().and_then(|_| {
-            hash_c_file_with_includes(cf)
-                .map(|h| object_cache_key(&clang_ver, "c-inc", &cache_key_flags, h.as_bytes()))
-        });
         jobs.push(CompileJob {
-            key,
+            key: hash_c_file_with_includes(cf).and_then(|h| objects.key("c-inc", h.as_bytes())),
             source: CompileSource::FilePath(cf.clone()),
             flags: obj_flags.clone(),
         });
@@ -1772,7 +1890,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
             &clang,
             &jobs,
             &tmp_dir,
-            cache_dir.as_deref(),
+            objects.dir.as_deref(),
             a.jobs,
         )?;
 
@@ -1785,7 +1903,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
                 &tmp_dir,
                 &export_names,
                 &host_imports,
-                &emitted.needed_runtime_syms,
+                &built.needed_runtime_syms,
             )?;
         } else {
             link_native_output(
@@ -1820,7 +1938,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
             ("ok", crate::json::Json::Bool(true)),
             ("output", crate::json::Json::str(out_path.display().to_string())),
             ("spec_fns", crate::json::Json::Int(spec_prog.fns.len() as i64)),
-            ("cgus", crate::json::Json::Int(emitted_cgu_count as i64)),
+            ("cgus", crate::json::Json::Int(unit_count as i64)),
             (
                 "obligations",
                 crate::json::Json::obj(vec![
@@ -1841,7 +1959,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         "Built {} (bedrockc, {} fns, {} CGUs, cache: {} hits / {} compiled, obls: {} T1 / {} cache / {} Z3, {:.1} ms)",
         out_path.display(),
         spec_prog.fns.len(),
-        emitted_cgu_count,
+        unit_count,
         hits,
         misses,
         all_smt.tier1_proven,
@@ -1855,8 +1973,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
         println!("==============================================");
         println!("Phase Timings:");
         print_check_timings(&ctimings, spec_ms);
-        println!("  lower:       {:.2} ms", lower_ms);
-        println!("  llvm-emit:   {:.2} ms", emit_ms);
+        print_backend_timings(&built);
         println!("  clang+link:  {:.2} ms", clang_ms);
         println!("  total:       {:.2} ms", total_ms);
         println!(
@@ -1866,7 +1983,7 @@ fn run_kernel_command(a: &BuildArgs) -> Result<(), String> {
             all_smt.tier2_cache_hits,
             all_smt.tier3_z3_calls,
             all_smt.trapped,
-            all_smt.rlimit
+            if all_smt.rlimit != 0 { all_smt.rlimit } else { rlimit }
         );
     }
 
@@ -1977,7 +2094,7 @@ fn run_interp_command(a: &BuildArgs) -> Result<(), String> {
         format_interp_val, interp_core_prog, InterpOptions, InterpResult,
     };
     use crate::kernel::lower::{lower_to_core_ir, LowerOptions};
-    use crate::kernel::specialize::specialize_program_with_limits;
+    use crate::kernel::specialize::specialize_program;
     use crate::kernel::{check_program, CheckOptions};
 
     let clang = find_clang()?;
@@ -1992,17 +2109,9 @@ fn run_interp_command(a: &BuildArgs) -> Result<(), String> {
         rlimit,
     };
     let (entry_mod_path, arts, _) = check_program(&a.entry, &check_opts)?;
-    let (spec_prog, _, _, trapped_deferred) = specialize_program_with_limits(
-        &entry_mod_path,
-        &arts,
-        tgt.pointer_size,
-        a.checked || unknown_trap,
-        unknown_trap,
-        proof_cache.as_deref(),
-        rlimit,
-        a.max_specializations,
-        a.unlimited_specializations,
-    )?;
+    let settings = spec_settings(a, &tgt, proof_cache.as_deref());
+    let (spec_prog, _, _, trapped_deferred) =
+        specialize_program(&entry_mod_path, &arts, &settings)?;
     let mut trapped_obls = Vec::new();
     for art in &arts {
         for o in &art.checked_obls {
@@ -2510,7 +2619,7 @@ fn run_test_one_file(
     use crate::kernel::llvm_emit::{emit_core_prog_llvm, LlvmEmitOptions};
     use crate::kernel::lower::{lower_to_core_ir, LowerOptions};
     use crate::kernel::runtime::emit_c_runtime_source;
-    use crate::kernel::specialize::specialize_program_with_limits;
+    use crate::kernel::specialize::specialize_program;
     use crate::kernel::test_cache::{
         analyze_test, decide_test, load_file_state, make_test_record, save_file_state,
         save_passing_verdict, ProgramIndex, TestAnalysis, TestDecision, TestVerdictConfig,
@@ -2747,13 +2856,13 @@ fn run_test_one_file(
                 prop_param,
                 enable_actor_sim,
             )?;
-            test_name_map.insert(t.name.clone(), body_fn_name);
+            test_name_map.insert(t.unit_name(), body_fn_name);
             arts[root_idx].fns.push(body_fn);
             test_exports.push(export_c);
         } else {
             let cname = format!("__bedrock_test_{}", run_idx);
             let body_fn_name = format!("__bedrock_test_body_{}", run_idx);
-            test_name_map.insert(t.name.clone(), body_fn_name.clone());
+            test_name_map.insert(t.unit_name(), body_fn_name.clone());
             let body_ret_ty = t.body.ty_ref().clone();
             arts[root_idx].fns.push(crate::kernel::ast::DFn {
                 name: body_fn_name.clone(),
@@ -2845,17 +2954,9 @@ fn run_test_one_file(
         }
     }
 
-    let (spec_prog, _, _, trapped_deferred) = specialize_program_with_limits(
-        &entry_mod_path,
-        &arts,
-        tgt.pointer_size,
-        a.checked || unknown_trap,
-        unknown_trap,
-        proof_cache.as_deref(),
-        rlimit,
-        a.max_specializations,
-        a.unlimited_specializations,
-    )?;
+    let settings = spec_settings(a, &tgt, proof_cache.as_deref());
+    let (spec_prog, _, _, trapped_deferred) =
+        specialize_program(&entry_mod_path, &arts, &settings)?;
 
     let mut trapped_obls = Vec::new();
     for art in &arts {
@@ -2866,6 +2967,7 @@ fn run_test_one_file(
         }
     }
     trapped_obls.extend(trapped_deferred);
+
     let has_trapped = !trapped_obls.is_empty();
 
     let lower_opts = LowerOptions {
@@ -3883,8 +3985,11 @@ fn main() {
     }
     let handle = std::thread::Builder::new()
         .name("bedrockc-main".to_string())
-        .stack_size(128 * 1024 * 1024)
-        .spawn(run_main)
+        .stack_size(crate::parallel::MAIN_STACK_BYTES)
+        .spawn(|| {
+            crate::parallel::mark_big_stack();
+            run_main()
+        })
         .expect("failed to spawn bedrockc main thread");
     match handle.join() {
         Ok(Ok(())) => {}

@@ -16,8 +16,10 @@
 //!   - Sound `Assume` lowering (`lower_pure_ip` / `lower_pure_ix`) and lexical facts (`LFacts`)
 //!   - Full `--checked` and `--unknown=trap` (`opts.trapped_obls`) runtime trap guards
 //!   - Complete primitive, SIMD, atomic, arena, epoch, and actor lowering
-//!   - Post-lowering fixed-point `annotate_core_memory_attrs`, `annotate_core_nocapture`,
-//!     `verify_core_prog`, and `check_target_feature_abi`.
+//!   - Post-lowering fixed-point `annotate_core_attrs`, `verify_core_prog`, and
+//!     `check_target_feature_abi`.
+//!
+//! This file lowers one function at a time. `lower/program.rs` puts the program together.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -26,12 +28,22 @@ use std::rc::Rc;
 use crate::kernel::ast::*;
 use crate::kernel::core_ir::*;
 use crate::kernel::layout::{align_up, LayoutCache, LayoutEnv};
-use crate::kernel::specialize::{
-    mangle_drop_fn_name, SpecDispatchTable, SpecFn, SpecProg,
-};
+use crate::kernel::name::Name;
+use crate::kernel::persist::ScopeMap;
+use crate::kernel::specialize::{SpecDispatchTable, SpecFn, SpecProg};
+use crate::parallel::in_parallel;
 use crate::sexpr::Loc;
 use crate::sha256::sha256_hex;
 use crate::target::BuildTarget;
+
+mod abi;
+mod keys;
+mod program;
+mod scan;
+
+use abi::FnAbi;
+use program::{layout_env, Helper, Program, Trace};
+pub use program::{lower_program, lower_to_core_ir, KeptProgram};
 
 // ============================================================================
 // Public Options & Entrypoint Signature
@@ -61,30 +73,6 @@ impl Default for LowerOptions {
 // ============================================================================
 
 type LocKey = (String, u32, u32);
-
-#[derive(Clone, Debug)]
-struct FnAbi {
-    #[allow(dead_code)]
-    name: String,
-    #[allow(dead_code)]
-    is_export: bool,
-    k_params: Vec<KParam>,
-    c_params: Vec<(String, CoreType)>,
-    /// Start index and count in `c_params` corresponding to each `k_params[i]`.
-    param_c_ranges: Vec<(usize, usize)>,
-    /// Optional scalarized register chunks `(byte_off, core_ty, align)` for owned small-agg params.
-    param_reg_chunks: Vec<Option<Vec<(usize, CoreType, usize)>>>,
-    ret_type: Type,
-    sret: bool,
-    /// Optional scalarized register chunks `(byte_off, core_ty, align)` for small-agg returns.
-    reg_ret: Option<Vec<(usize, CoreType, usize)>>,
-    aborts: Vec<KRef>,
-    tag_ty: Option<CoreType>,
-    ret_types: Vec<CoreType>,
-    apayload: bool,
-    apayload_size: usize,
-    apayload_align: usize,
-}
 
 /// True if `ty` is a zero-implicit-padding pure bit-POD type (no pointers, resources, bool, or atomics).
 fn is_zero_pad_bit_pod(layout: &LayoutEnv<'_>, ty: &Type) -> Result<bool, String> {
@@ -257,11 +245,11 @@ struct VarInfo {
     core_ty: CoreType,
 }
 
-type VarEnv = HashMap<String, VarInfo>;
+type VarEnv = ScopeMap<VarInfo>;
 
 /// Cleanup entries on the per-scope cleanup stack (outermost at index 0, innermost at end;
 /// executed in reverse order for LIFO semantics).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum Cleanup<'a> {
     DropVar {
         var_core_name: String,
@@ -339,7 +327,7 @@ impl LFacts {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct LState<'a> {
     cleanups: Vec<Cleanup<'a>>,
     live_vars: BTreeSet<String>,
@@ -780,170 +768,11 @@ fn rt_c_import(name: &str) -> Option<CoreImport> {
 // Pre-scans & Static Analyses
 // ============================================================================
 
-fn collect_all_aborts_in_expr(e: &Expr, out: &mut Vec<KRef>) {
-    match &e.kind {
-        ExprKind::Perform { eff_ref, args } => {
-            if !eff_ref.is_suspend() {
-                out.push(eff_ref.clone());
-            }
-            for a in args {
-                collect_all_aborts_in_expr(a, out);
-            }
-        }
-        ExprKind::Handle { body, clauses } => {
-            collect_all_aborts_in_expr(body, out);
-            for cl in clauses {
-                out.push(cl.eff_ref.clone());
-                collect_all_aborts_in_expr(&cl.body, out);
-            }
-        }
-        ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
-            for b in bindings {
-                collect_all_aborts_in_expr(&b.init, out);
-            }
-            collect_all_aborts_in_expr(body, out);
-        }
-        ExprKind::DestructStruct { target, body, .. } => {
-            collect_all_aborts_in_expr(target, out);
-            collect_all_aborts_in_expr(body, out);
-        }
-        ExprKind::If { cond, then_br, else_br } => {
-            collect_all_aborts_in_expr(cond, out);
-            collect_all_aborts_in_expr(then_br, out);
-            collect_all_aborts_in_expr(else_br, out);
-        }
-        ExprKind::Begin(es)
-        | ExprKind::ArrayMake(es)
-        | ExprKind::Call { args: es, .. }
-        | ExprKind::TailCall { args: es, .. }
-        | ExprKind::Prim { args: es, .. }
-        | ExprKind::StructMake { field_exprs: es, .. }
-        | ExprKind::UnionMake { field_exprs: es, .. }
-        | ExprKind::Recur { args: es, .. }
-        | ExprKind::ActorSpawn { inits: es, .. } => {
-            for x in es {
-                collect_all_aborts_in_expr(x, out);
-            }
-        }
-        ExprKind::Field { target, .. }
-        | ExprKind::ArrayRepeat { val: target, .. }
-        | ExprKind::Break { expr: target, .. }
-        | ExprKind::Return(target)
-        | ExprKind::Unsafe(target)
-        | ExprKind::WithArena { body: target, .. }
-        | ExprKind::WithEpoch(target)
-        | ExprKind::Lambda { body: target, .. } => collect_all_aborts_in_expr(target, out),
-        ExprKind::SetField { target, val, .. } => {
-            collect_all_aborts_in_expr(target, out);
-            collect_all_aborts_in_expr(val, out);
-        }
-        ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
-            collect_all_aborts_in_expr(target, out);
-            collect_all_aborts_in_expr(index, out);
-        }
-        ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-            collect_all_aborts_in_expr(target, out);
-            collect_all_aborts_in_expr(index, out);
-            collect_all_aborts_in_expr(val, out);
-        }
-        ExprKind::Match { target, arms, .. } => {
-            collect_all_aborts_in_expr(target, out);
-            for arm in arms {
-                collect_all_aborts_in_expr(&arm.body, out);
-            }
-        }
-        ExprKind::Switch { target, arms, default } => {
-            collect_all_aborts_in_expr(target, out);
-            for arm in arms {
-                collect_all_aborts_in_expr(&arm.body, out);
-            }
-            collect_all_aborts_in_expr(default, out);
-        }
-        ExprKind::Dispatch { index, args, .. } => {
-            collect_all_aborts_in_expr(index, out);
-            for a in args {
-                collect_all_aborts_in_expr(a, out);
-            }
-        }
-        ExprKind::LetView { view, body, .. } => {
-            match view {
-                ViewExpr::Field(t, _)
-                | ViewExpr::ArraySlice(t)
-                | ViewExpr::BoxDeref(t)
-                | ViewExpr::SharedDeref(t)
-                | ViewExpr::InDeref(t)
-                | ViewExpr::MaybeUninitDeref(t)
-                | ViewExpr::Alias(t) => collect_all_aborts_in_expr(t, out),
-                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
-                ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                    collect_all_aborts_in_expr(t, out);
-                    collect_all_aborts_in_expr(i, out);
-                }
-                ViewExpr::SubSlice(t, s, l) => {
-                    collect_all_aborts_in_expr(t, out);
-                    collect_all_aborts_in_expr(s, out);
-                    collect_all_aborts_in_expr(l, out);
-                }
-            }
-            collect_all_aborts_in_expr(body, out);
-        }
-        ExprKind::LetViewCall { args, body, .. } => {
-            for a in args {
-                collect_all_aborts_in_expr(a, out);
-            }
-            collect_all_aborts_in_expr(body, out);
-        }
-        ExprKind::ViewJoin { view_body, cont_body, .. } => {
-            collect_all_aborts_in_expr(view_body, out);
-            collect_all_aborts_in_expr(cont_body, out);
-        }
-        ExprKind::ViewYield { args, .. } => {
-            for a in args {
-                collect_all_aborts_in_expr(a, out);
-            }
-        }
-        ExprKind::ForIndex { bound, body, .. } => {
-            collect_all_aborts_in_expr(bound, out);
-            collect_all_aborts_in_expr(body, out);
-        }
-        ExprKind::Defer { cleanup, body } => {
-            collect_all_aborts_in_expr(cleanup, out);
-            collect_all_aborts_in_expr(body, out);
-        }
-        ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-            collect_all_aborts_in_expr(actor, out);
-            for a in args {
-                collect_all_aborts_in_expr(a, out);
-            }
-        }
-        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
-            collect_all_aborts_in_expr(actor, out);
-            for a in args {
-                collect_all_aborts_in_expr(a, out);
-            }
-            if let Some(t) = timeout {
-                collect_all_aborts_in_expr(t, out);
-            }
-            collect_all_aborts_in_expr(fallback, out);
-        }
-        ExprKind::Var { .. }
-        | ExprKind::Int(_)
-        | ExprKind::Float(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Unit
-        | ExprKind::Assert(_)
-        | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-        | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
-        | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
-        ExprKind::TlsSet { val, .. } => collect_all_aborts_in_expr(val, out),
-    }
-}
-
 /// Find local scalar variables whose address is taken (passed to Ref/Mut scalar param,
 /// declared via `var`, mutated via `mut-set!`, deref'd, or `ref-as-ptr`/`mut-as-ptr`/`mut-from-ref`).
-fn find_addr_taken_vars(
+fn find_addr_taken_vars<'a>(
     e: &Expr,
-    fn_abi_map: &HashMap<String, FnAbi>,
+    abi: &dyn Fn(&str) -> Option<&'a FnAbi<'a>>,
     import_c_map: &HashMap<String, &DImportC>,
     dt_map: &HashMap<String, &SpecDispatchTable>,
 ) -> HashSet<String> {
@@ -953,9 +782,9 @@ fn find_addr_taken_vars(
             taken.insert(name.clone());
         }
     }
-    fn walk(
+    fn walk<'a>(
         ex: &Expr,
-        fn_abi_map: &HashMap<String, FnAbi>,
+        abi: &dyn Fn(&str) -> Option<&'a FnAbi<'a>>,
         import_c_map: &HashMap<String, &DImportC>,
         dt_map: &HashMap<String, &SpecDispatchTable>,
         taken: &mut HashSet<String>,
@@ -966,9 +795,8 @@ fn find_addr_taken_vars(
         match &ex.kind {
             ExprKind::Call { callee, args, .. } => {
                 let cn = callee_name(callee);
-                let params: Option<&[KParam]> = fn_abi_map
-                    .get(cn)
-                    .map(|a| a.k_params.as_slice())
+                let params: Option<&[KParam]> = abi(cn)
+                    .map(|a| a.k_params)
                     .or_else(|| import_c_map.get(cn).map(|i| i.params.as_slice()));
                 if let Some(ps) = params {
                     for (p, a) in ps.iter().zip(args.iter()) {
@@ -981,11 +809,11 @@ fn find_addr_taken_vars(
                     }
                 }
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(a, abi, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::TailCall { callee, args, .. } => {
-                if let Some(abi) = fn_abi_map.get(callee.name.as_str()) {
+                if let Some(abi) = abi(callee.name.as_str()) {
                     for (p, a) in abi.k_params.iter().zip(args.iter()) {
                         if matches!(p.mode, Mode::Ref | Mode::Mut)
                             && !matches!(p.ty, Type::Slice(_, _))
@@ -996,11 +824,11 @@ fn find_addr_taken_vars(
                     }
                 }
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(a, abi, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Dispatch { table, index, args, .. } => {
-                walk(index, fn_abi_map, import_c_map, dt_map, taken);
+                walk(index, abi, import_c_map, dt_map, taken);
                 if let Some(dt) = dt_map.get(table.name.as_str()) {
                     for (p, a) in dt.params.iter().zip(args.iter()) {
                         if matches!(p.mode, Mode::Ref | Mode::Mut)
@@ -1012,7 +840,7 @@ fn find_addr_taken_vars(
                     }
                 }
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(a, abi, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Prim { op, args, .. } => {
@@ -1029,7 +857,7 @@ fn find_addr_taken_vars(
                     }
                 }
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(a, abi, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Let { bindings, kind, body, .. } => {
@@ -1039,18 +867,18 @@ fn find_addr_taken_vars(
                     }
                 }
                 for b in bindings {
-                    walk(&b.init, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(&b.init, abi, import_c_map, dt_map, taken);
                 }
-                walk(body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(body, abi, import_c_map, dt_map, taken);
             }
             ExprKind::DestructStruct { target, body, .. } => {
-                walk(target, fn_abi_map, import_c_map, dt_map, taken);
-                walk(body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(target, abi, import_c_map, dt_map, taken);
+                walk(body, abi, import_c_map, dt_map, taken);
             }
             ExprKind::If { cond, then_br, else_br } => {
-                walk(cond, fn_abi_map, import_c_map, dt_map, taken);
-                walk(then_br, fn_abi_map, import_c_map, dt_map, taken);
-                walk(else_br, fn_abi_map, import_c_map, dt_map, taken);
+                walk(cond, abi, import_c_map, dt_map, taken);
+                walk(then_br, abi, import_c_map, dt_map, taken);
+                walk(else_br, abi, import_c_map, dt_map, taken);
             }
             ExprKind::Begin(es)
             | ExprKind::ArrayMake(es)
@@ -1060,7 +888,7 @@ fn find_addr_taken_vars(
             | ExprKind::Perform { args: es, .. }
             | ExprKind::ActorSpawn { inits: es, .. } => {
                 for x in es {
-                    walk(x, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(x, abi, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Field { target, .. }
@@ -1070,32 +898,32 @@ fn find_addr_taken_vars(
             | ExprKind::Unsafe(target)
             | ExprKind::WithArena { body: target, .. }
             | ExprKind::WithEpoch(target)
-            | ExprKind::Lambda { body: target, .. } => walk(target, fn_abi_map, import_c_map, dt_map, taken),
+            | ExprKind::Lambda { body: target, .. } => walk(target, abi, import_c_map, dt_map, taken),
             ExprKind::SetField { target, val, .. } => {
-                walk(target, fn_abi_map, import_c_map, dt_map, taken);
-                walk(val, fn_abi_map, import_c_map, dt_map, taken);
+                walk(target, abi, import_c_map, dt_map, taken);
+                walk(val, abi, import_c_map, dt_map, taken);
             }
             ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
-                walk(target, fn_abi_map, import_c_map, dt_map, taken);
-                walk(index, fn_abi_map, import_c_map, dt_map, taken);
+                walk(target, abi, import_c_map, dt_map, taken);
+                walk(index, abi, import_c_map, dt_map, taken);
             }
             ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-                walk(target, fn_abi_map, import_c_map, dt_map, taken);
-                walk(index, fn_abi_map, import_c_map, dt_map, taken);
-                walk(val, fn_abi_map, import_c_map, dt_map, taken);
+                walk(target, abi, import_c_map, dt_map, taken);
+                walk(index, abi, import_c_map, dt_map, taken);
+                walk(val, abi, import_c_map, dt_map, taken);
             }
             ExprKind::Match { target, arms, .. } => {
-                walk(target, fn_abi_map, import_c_map, dt_map, taken);
+                walk(target, abi, import_c_map, dt_map, taken);
                 for arm in arms {
-                    walk(&arm.body, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(&arm.body, abi, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Switch { target, arms, default } => {
-                walk(target, fn_abi_map, import_c_map, dt_map, taken);
+                walk(target, abi, import_c_map, dt_map, taken);
                 for arm in arms {
-                    walk(&arm.body, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(&arm.body, abi, import_c_map, dt_map, taken);
                 }
-                walk(default, fn_abi_map, import_c_map, dt_map, taken);
+                walk(default, abi, import_c_map, dt_map, taken);
             }
             ExprKind::LetView { view, body, .. } => {
                 match view {
@@ -1105,36 +933,36 @@ fn find_addr_taken_vars(
                     | ViewExpr::SharedDeref(t)
                     | ViewExpr::InDeref(t)
                     | ViewExpr::MaybeUninitDeref(t) => {
-                        walk(t, fn_abi_map, import_c_map, dt_map, taken)
+                        walk(t, abi, import_c_map, dt_map, taken)
                     }
                     ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
                     ViewExpr::Alias(t) => {
                         if !matches!(t.ty_ref(), Type::Slice(_, _)) && !t.ty_ref().is_aggregate() {
                             mark_var(t, taken);
                         }
-                        walk(t, fn_abi_map, import_c_map, dt_map, taken);
+                        walk(t, abi, import_c_map, dt_map, taken);
                     }
                     ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                        walk(t, fn_abi_map, import_c_map, dt_map, taken);
-                        walk(i, fn_abi_map, import_c_map, dt_map, taken);
+                        walk(t, abi, import_c_map, dt_map, taken);
+                        walk(i, abi, import_c_map, dt_map, taken);
                     }
                     ViewExpr::SubSlice(t, s, l) => {
-                        walk(t, fn_abi_map, import_c_map, dt_map, taken);
-                        walk(s, fn_abi_map, import_c_map, dt_map, taken);
-                        walk(l, fn_abi_map, import_c_map, dt_map, taken);
+                        walk(t, abi, import_c_map, dt_map, taken);
+                        walk(s, abi, import_c_map, dt_map, taken);
+                        walk(l, abi, import_c_map, dt_map, taken);
                     }
                 }
-                walk(body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(body, abi, import_c_map, dt_map, taken);
             }
             ExprKind::LetViewCall { args, body, .. } => {
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(a, abi, import_c_map, dt_map, taken);
                 }
-                walk(body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(body, abi, import_c_map, dt_map, taken);
             }
             ExprKind::ViewJoin { view_body, cont_body, .. } => {
-                walk(view_body, fn_abi_map, import_c_map, dt_map, taken);
-                walk(cont_body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(view_body, abi, import_c_map, dt_map, taken);
+                walk(cont_body, abi, import_c_map, dt_map, taken);
             }
             ExprKind::ViewYield { args, arg_modes, .. } => {
                 for (a, &m) in args.iter().zip(arg_modes.iter()) {
@@ -1144,12 +972,12 @@ fn find_addr_taken_vars(
                     {
                         mark_var(a, taken);
                     }
-                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(a, abi, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::ForIndex { bound, body, .. } => {
-                walk(bound, fn_abi_map, import_c_map, dt_map, taken);
-                walk(body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(bound, abi, import_c_map, dt_map, taken);
+                walk(body, abi, import_c_map, dt_map, taken);
             }
             ExprKind::Loop { bindings, body, .. } => {
                 for b in bindings {
@@ -1159,35 +987,35 @@ fn find_addr_taken_vars(
                     {
                         mark_var(&b.init, taken);
                     }
-                    walk(&b.init, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(&b.init, abi, import_c_map, dt_map, taken);
                 }
-                walk(body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(body, abi, import_c_map, dt_map, taken);
             }
             ExprKind::Handle { body, clauses } => {
-                walk(body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(body, abi, import_c_map, dt_map, taken);
                 for cl in clauses {
-                    walk(&cl.body, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(&cl.body, abi, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::Defer { cleanup, body } => {
-                walk(cleanup, fn_abi_map, import_c_map, dt_map, taken);
-                walk(body, fn_abi_map, import_c_map, dt_map, taken);
+                walk(cleanup, abi, import_c_map, dt_map, taken);
+                walk(body, abi, import_c_map, dt_map, taken);
             }
             ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-                walk(actor, fn_abi_map, import_c_map, dt_map, taken);
+                walk(actor, abi, import_c_map, dt_map, taken);
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(a, abi, import_c_map, dt_map, taken);
                 }
             }
             ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
-                walk(actor, fn_abi_map, import_c_map, dt_map, taken);
+                walk(actor, abi, import_c_map, dt_map, taken);
                 for a in args {
-                    walk(a, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(a, abi, import_c_map, dt_map, taken);
                 }
                 if let Some(t) = timeout {
-                    walk(t, fn_abi_map, import_c_map, dt_map, taken);
+                    walk(t, abi, import_c_map, dt_map, taken);
                 }
-                walk(fallback, fn_abi_map, import_c_map, dt_map, taken);
+                walk(fallback, abi, import_c_map, dt_map, taken);
             }
             ExprKind::Var { .. }
             | ExprKind::Int(_)
@@ -1198,10 +1026,10 @@ fn find_addr_taken_vars(
             | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
             | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
             | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
-            ExprKind::TlsSet { val, .. } => walk(val, fn_abi_map, import_c_map, dt_map, taken),
+            ExprKind::TlsSet { val, .. } => walk(val, abi, import_c_map, dt_map, taken),
         }
     }
-    walk(e, fn_abi_map, import_c_map, dt_map, &mut taken);
+    walk(e, abi, import_c_map, dt_map, &mut taken);
     taken
 }
 
@@ -1217,554 +1045,6 @@ fn expr_is_zero_bytes(e: &Expr) -> bool {
         ExprKind::ArrayRepeat { val, .. } => expr_is_zero_bytes(val),
         _ => false,
     }
-}
-
-/// Conservatively check whether `e` contains an `ExprKind::Unsafe` block.
-fn expr_contains_unsafe(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Unsafe(_) => true,
-        ExprKind::Var { .. }
-        | ExprKind::Int(_)
-        | ExprKind::Float(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Unit
-        | ExprKind::Assert(_)
-        | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-        | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
-        | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => false,
-        ExprKind::TlsSet { val, .. } => expr_contains_unsafe(val),
-        ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
-            bindings.iter().any(|b| expr_contains_unsafe(&b.init)) || expr_contains_unsafe(body)
-        }
-        ExprKind::DestructStruct { target, body, .. } => {
-            expr_contains_unsafe(target) || expr_contains_unsafe(body)
-        }
-        ExprKind::If { cond, then_br, else_br } => {
-            expr_contains_unsafe(cond) || expr_contains_unsafe(then_br) || expr_contains_unsafe(else_br)
-        }
-        ExprKind::Begin(es)
-        | ExprKind::ArrayMake(es)
-        | ExprKind::Call { args: es, .. }
-        | ExprKind::TailCall { args: es, .. }
-        | ExprKind::Prim { args: es, .. }
-        | ExprKind::StructMake { field_exprs: es, .. }
-        | ExprKind::UnionMake { field_exprs: es, .. }
-        | ExprKind::Recur { args: es, .. }
-        | ExprKind::Perform { args: es, .. }
-        | ExprKind::ActorSpawn { inits: es, .. } => es.iter().any(expr_contains_unsafe),
-        ExprKind::Field { target, .. }
-        | ExprKind::ArrayRepeat { val: target, .. }
-        | ExprKind::Break { expr: target, .. }
-        | ExprKind::Return(target)
-        | ExprKind::WithArena { body: target, .. }
-        | ExprKind::WithEpoch(target) => expr_contains_unsafe(target),
-        ExprKind::SetField { target, val, .. } => {
-            expr_contains_unsafe(target) || expr_contains_unsafe(val)
-        }
-        ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
-            expr_contains_unsafe(target) || expr_contains_unsafe(index)
-        }
-        ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-            expr_contains_unsafe(target) || expr_contains_unsafe(index) || expr_contains_unsafe(val)
-        }
-        ExprKind::Match { target, arms, .. } => {
-            expr_contains_unsafe(target) || arms.iter().any(|a| expr_contains_unsafe(&a.body))
-        }
-        ExprKind::Switch { target, arms, default } => {
-            expr_contains_unsafe(target)
-                || arms.iter().any(|a| expr_contains_unsafe(&a.body))
-                || expr_contains_unsafe(default)
-        }
-        ExprKind::Dispatch { index, args, .. } => {
-            expr_contains_unsafe(index) || args.iter().any(expr_contains_unsafe)
-        }
-        ExprKind::LetView { view, body, .. } => {
-            let v_bad = match view {
-                ViewExpr::Field(t, _)
-                | ViewExpr::ArraySlice(t)
-                | ViewExpr::BoxDeref(t)
-                | ViewExpr::SharedDeref(t)
-                | ViewExpr::InDeref(t)
-                | ViewExpr::Alias(t) => expr_contains_unsafe(t),
-                ViewExpr::MaybeUninitDeref(_) => true,
-                ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => false,
-                ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                    expr_contains_unsafe(t) || expr_contains_unsafe(i)
-                }
-                ViewExpr::SubSlice(t, s, l) => {
-                    expr_contains_unsafe(t) || expr_contains_unsafe(s) || expr_contains_unsafe(l)
-                }
-            };
-            v_bad || expr_contains_unsafe(body)
-        }
-        ExprKind::LetViewCall { args, body, .. } => {
-            args.iter().any(expr_contains_unsafe) || expr_contains_unsafe(body)
-        }
-        ExprKind::ViewJoin { view_body, cont_body, .. } => {
-            expr_contains_unsafe(view_body) || expr_contains_unsafe(cont_body)
-        }
-        ExprKind::ViewYield { args, .. } => args.iter().any(expr_contains_unsafe),
-        ExprKind::ForIndex { bound, body, .. } => {
-            expr_contains_unsafe(bound) || expr_contains_unsafe(body)
-        }
-        ExprKind::Handle { body, clauses } => {
-            expr_contains_unsafe(body) || clauses.iter().any(|c| expr_contains_unsafe(&c.body))
-        }
-        ExprKind::Defer { cleanup, body } => {
-            expr_contains_unsafe(cleanup) || expr_contains_unsafe(body)
-        }
-        ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-            expr_contains_unsafe(actor) || args.iter().any(expr_contains_unsafe)
-        }
-        ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
-            expr_contains_unsafe(actor)
-                || args.iter().any(expr_contains_unsafe)
-                || timeout.as_deref().map_or(false, expr_contains_unsafe)
-                || expr_contains_unsafe(fallback)
-        }
-        ExprKind::Lambda { .. } => true,
-    }
-}
-
-/// Collect direct specialized-function callees and detect C-import / actor calls.
-fn scan_expr_calls(
-    ex: &Expr,
-    import_c_map: &HashMap<String, &DImportC>,
-) -> (HashSet<String>, bool) {
-    let mut callees = HashSet::new();
-    let mut hits_extern = false;
-    fn walk(
-        e: &Expr,
-        import_c_map: &HashMap<String, &DImportC>,
-        callees: &mut HashSet<String>,
-        hits_extern: &mut bool,
-    ) {
-        match &e.kind {
-            ExprKind::Var { .. }
-            | ExprKind::Int(_)
-            | ExprKind::Float(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Unit
-            | ExprKind::Assert(_)
-            | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
-            | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
-            ExprKind::TlsSet { val, .. } => walk(val, import_c_map, callees, hits_extern),
-            ExprKind::Call { callee, args, .. } => {
-                let cn = callee_name(callee);
-                if import_c_map.contains_key(cn) {
-                    *hits_extern = true;
-                } else {
-                    callees.insert(cn.to_string());
-                }
-                for a in args {
-                    walk(a, import_c_map, callees, hits_extern);
-                }
-            }
-            ExprKind::TailCall { callee, args, .. } => {
-                callees.insert(callee.name.to_string());
-                for a in args {
-                    walk(a, import_c_map, callees, hits_extern);
-                }
-            }
-            ExprKind::Dispatch { table, index, args, .. } => {
-                callees.insert(format!("__dt::{}", table.name));
-                walk(index, import_c_map, callees, hits_extern);
-                for a in args {
-                    walk(a, import_c_map, callees, hits_extern);
-                }
-            }
-            ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-                *hits_extern = true;
-                walk(actor, import_c_map, callees, hits_extern);
-                for a in args {
-                    walk(a, import_c_map, callees, hits_extern);
-                }
-            }
-            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
-                *hits_extern = true;
-                walk(actor, import_c_map, callees, hits_extern);
-                for a in args {
-                    walk(a, import_c_map, callees, hits_extern);
-                }
-                if let Some(t) = timeout {
-                    walk(t, import_c_map, callees, hits_extern);
-                }
-                walk(fallback, import_c_map, callees, hits_extern);
-            }
-            ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
-                for b in bindings {
-                    walk(&b.init, import_c_map, callees, hits_extern);
-                }
-                walk(body, import_c_map, callees, hits_extern);
-            }
-            ExprKind::DestructStruct { target, body, .. } => {
-                walk(target, import_c_map, callees, hits_extern);
-                walk(body, import_c_map, callees, hits_extern);
-            }
-            ExprKind::If { cond, then_br, else_br } => {
-                walk(cond, import_c_map, callees, hits_extern);
-                walk(then_br, import_c_map, callees, hits_extern);
-                walk(else_br, import_c_map, callees, hits_extern);
-            }
-            ExprKind::Begin(es)
-            | ExprKind::ArrayMake(es)
-            | ExprKind::Prim { args: es, .. }
-            | ExprKind::StructMake { field_exprs: es, .. }
-            | ExprKind::UnionMake { field_exprs: es, .. }
-            | ExprKind::Recur { args: es, .. }
-            | ExprKind::Perform { args: es, .. }
-            | ExprKind::ActorSpawn { inits: es, .. } => {
-                for x in es {
-                    walk(x, import_c_map, callees, hits_extern);
-                }
-            }
-            ExprKind::Field { target, .. }
-            | ExprKind::ArrayRepeat { val: target, .. }
-            | ExprKind::Break { expr: target, .. }
-            | ExprKind::Return(target)
-            | ExprKind::Unsafe(target)
-            | ExprKind::WithArena { body: target, .. }
-            | ExprKind::WithEpoch(target) => walk(target, import_c_map, callees, hits_extern),
-            ExprKind::SetField { target, val, .. } => {
-                walk(target, import_c_map, callees, hits_extern);
-                walk(val, import_c_map, callees, hits_extern);
-            }
-            ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
-                walk(target, import_c_map, callees, hits_extern);
-                walk(index, import_c_map, callees, hits_extern);
-            }
-            ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-                walk(target, import_c_map, callees, hits_extern);
-                walk(index, import_c_map, callees, hits_extern);
-                walk(val, import_c_map, callees, hits_extern);
-            }
-            ExprKind::Match { target, arms, .. } => {
-                walk(target, import_c_map, callees, hits_extern);
-                for a in arms {
-                    walk(&a.body, import_c_map, callees, hits_extern);
-                }
-            }
-            ExprKind::Switch { target, arms, default } => {
-                walk(target, import_c_map, callees, hits_extern);
-                for a in arms {
-                    walk(&a.body, import_c_map, callees, hits_extern);
-                }
-                walk(default, import_c_map, callees, hits_extern);
-            }
-            ExprKind::LetView { view, body, .. } => {
-                match view {
-                    ViewExpr::Field(t, _)
-                    | ViewExpr::ArraySlice(t)
-                    | ViewExpr::BoxDeref(t)
-                    | ViewExpr::SharedDeref(t)
-                    | ViewExpr::InDeref(t)
-                    | ViewExpr::MaybeUninitDeref(t)
-                    | ViewExpr::Alias(t) => walk(t, import_c_map, callees, hits_extern),
-                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
-                    ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                        walk(t, import_c_map, callees, hits_extern);
-                        walk(i, import_c_map, callees, hits_extern);
-                    }
-                    ViewExpr::SubSlice(t, s, l) => {
-                        walk(t, import_c_map, callees, hits_extern);
-                        walk(s, import_c_map, callees, hits_extern);
-                        walk(l, import_c_map, callees, hits_extern);
-                    }
-                }
-                walk(body, import_c_map, callees, hits_extern);
-            }
-            ExprKind::LetViewCall { args, body, .. } => {
-                for a in args {
-                    walk(a, import_c_map, callees, hits_extern);
-                }
-                walk(body, import_c_map, callees, hits_extern);
-            }
-            ExprKind::ViewJoin { view_body, cont_body, .. } => {
-                walk(view_body, import_c_map, callees, hits_extern);
-                walk(cont_body, import_c_map, callees, hits_extern);
-            }
-            ExprKind::ViewYield { args, .. } => {
-                for a in args {
-                    walk(a, import_c_map, callees, hits_extern);
-                }
-            }
-            ExprKind::ForIndex { bound, body, .. } => {
-                walk(bound, import_c_map, callees, hits_extern);
-                walk(body, import_c_map, callees, hits_extern);
-            }
-            ExprKind::Handle { body, clauses } => {
-                walk(body, import_c_map, callees, hits_extern);
-                for cl in clauses {
-                    walk(&cl.body, import_c_map, callees, hits_extern);
-                }
-            }
-            ExprKind::Defer { cleanup, body } => {
-                walk(cleanup, import_c_map, callees, hits_extern);
-                walk(body, import_c_map, callees, hits_extern);
-            }
-            ExprKind::Lambda { .. } => {
-                *hits_extern = true;
-            }
-        }
-    }
-    walk(ex, import_c_map, &mut callees, &mut hits_extern);
-    (callees, hits_extern)
-}
-
-/// True if `ex` calls any C import, actor send/ask, or function in `fn_may_unsafe`.
-fn expr_calls_may_unsafe(
-    ex: &Expr,
-    import_c_map: &HashMap<String, &DImportC>,
-    fn_may_unsafe: &HashSet<String>,
-) -> bool {
-    let (callees, hits_extern) = scan_expr_calls(ex, import_c_map);
-    hits_extern || callees.iter().any(|c| fn_may_unsafe.contains(c))
-}
-
-/// Compute the set of specialized functions that may mutate through a `Ref` parameter
-/// via `unsafe` pointer casts (`mut-from-ref`, `ref-as-ptr`, or `slice-as-ptr` + `ptr-write!`/FFI),
-/// propagated backwards through the call graph.
-fn compute_ref_may_mutate_fns(
-    fns: &[SpecFn],
-    dispatch_tables: &[SpecDispatchTable],
-) -> HashSet<String> {
-    let fn_names: HashSet<&str> = fns.iter().map(|f| f.name.as_str()).collect();
-    let mut direct_bad: HashSet<String> = HashSet::new();
-    let mut calls_of: HashMap<String, Vec<String>> = HashMap::with_capacity(fns.len());
-
-    fn scan(
-        e: &Expr,
-        fn_names: &HashSet<&str>,
-        callees: &mut HashSet<String>,
-        saw_ref_cast: &mut bool,
-        saw_slice_cast: &mut bool,
-        saw_write_or_ffi: &mut bool,
-    ) {
-        match &e.kind {
-            ExprKind::Prim { op, args, .. } => {
-                match op.as_str() {
-                    "mut-from-ref" | "ref-as-ptr" | "int-to-ptr" => *saw_ref_cast = true,
-                    "slice-as-ptr" => *saw_slice_cast = true,
-                    "ptr-write!" | "cfn-call" => *saw_write_or_ffi = true,
-                    _ => {}
-                }
-                for a in args {
-                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-            }
-            ExprKind::Call { callee, args, .. } => {
-                let cn = callee_name(callee);
-                if fn_names.contains(cn) {
-                    callees.insert(cn.to_string());
-                } else {
-                    *saw_write_or_ffi = true;
-                }
-                for a in args {
-                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-            }
-            ExprKind::TailCall { callee, args, .. } => {
-                if fn_names.contains(callee.name.as_str()) {
-                    callees.insert(callee.name.to_string());
-                } else {
-                    *saw_write_or_ffi = true;
-                }
-                for a in args {
-                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-            }
-            ExprKind::Dispatch { table, index, args, .. } => {
-                callees.insert(format!("__dt::{}", table.name));
-                scan(index, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                for a in args {
-                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-            }
-            ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
-                for b in bindings {
-                    scan(&b.init, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-                scan(body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::DestructStruct { target, body, .. } => {
-                scan(target, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::If { cond, then_br, else_br } => {
-                scan(cond, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(then_br, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(else_br, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::Begin(es)
-            | ExprKind::ArrayMake(es)
-            | ExprKind::StructMake { field_exprs: es, .. }
-            | ExprKind::UnionMake { field_exprs: es, .. }
-            | ExprKind::Recur { args: es, .. }
-            | ExprKind::Perform { args: es, .. }
-            | ExprKind::ActorSpawn { inits: es, .. } => {
-                for x in es {
-                    scan(x, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-            }
-            ExprKind::Return(inner)
-            | ExprKind::Break { expr: inner, .. }
-            | ExprKind::Unsafe(inner)
-            | ExprKind::WithArena { body: inner, .. }
-            | ExprKind::WithEpoch(inner)
-            | ExprKind::Field { target: inner, .. }
-            | ExprKind::ArrayRepeat { val: inner, .. }
-            | ExprKind::Lambda { body: inner, .. } => {
-                scan(inner, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::SetField { target, val, .. } => {
-                scan(target, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(val, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
-                scan(target, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(index, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-                scan(target, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(index, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(val, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::Match { target, arms, .. } => {
-                scan(target, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                for arm in arms {
-                    scan(&arm.body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-            }
-            ExprKind::Switch { target, arms, default } => {
-                scan(target, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                for arm in arms {
-                    scan(&arm.body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-                scan(default, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::LetView { view, body, .. } => {
-                match view {
-                    ViewExpr::Field(t, _)
-                    | ViewExpr::ArraySlice(t)
-                    | ViewExpr::BoxDeref(t)
-                    | ViewExpr::SharedDeref(t)
-                    | ViewExpr::InDeref(t)
-                    | ViewExpr::MaybeUninitDeref(t)
-                    | ViewExpr::Alias(t) => {
-                        scan(t, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                    }
-                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
-                    ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                        scan(t, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                        scan(i, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                    }
-                    ViewExpr::SubSlice(t, s, l) => {
-                        scan(t, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                        scan(s, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                        scan(l, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                    }
-                }
-                scan(body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::LetViewCall { args, body, .. } => {
-                for a in args {
-                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-                scan(body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::ViewJoin { view_body, cont_body, .. } => {
-                scan(view_body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(cont_body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::ViewYield { args, .. } => {
-                for a in args {
-                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-            }
-            ExprKind::ForIndex { bound, body, .. } => {
-                scan(bound, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::Handle { body, clauses } => {
-                scan(body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                for cl in clauses {
-                    scan(&cl.body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-            }
-            ExprKind::Defer { cleanup, body } => {
-                scan(cleanup, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                scan(body, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-                scan(actor, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                for a in args {
-                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-            }
-            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
-                scan(actor, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                for a in args {
-                    scan(a, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-                if let Some(t) = timeout {
-                    scan(t, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-                }
-                scan(fallback, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-            ExprKind::Var { .. }
-            | ExprKind::Int(_)
-            | ExprKind::Float(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Unit
-            | ExprKind::Assert(_)
-            | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
-            | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
-            ExprKind::TlsSet { val, .. } => {
-                *saw_write_or_ffi = true;
-                scan(val, fn_names, callees, saw_ref_cast, saw_slice_cast, saw_write_or_ffi);
-            }
-        }
-    }
-
-    for sf in fns {
-        let mut callees = HashSet::new();
-        let mut saw_ref_cast = false;
-        let mut saw_slice_cast = false;
-        let mut saw_write_or_ffi = false;
-        scan(
-            &sf.body,
-            &fn_names,
-            &mut callees,
-            &mut saw_ref_cast,
-            &mut saw_slice_cast,
-            &mut saw_write_or_ffi,
-        );
-        calls_of.insert(sf.name.clone(), callees.into_iter().collect());
-        if saw_ref_cast || (saw_slice_cast && saw_write_or_ffi) {
-            direct_bad.insert(sf.name.clone());
-        }
-    }
-
-    for dt in dispatch_tables {
-        calls_of.insert(format!("__dt::{}", dt.name), dt.entries.clone());
-    }
-
-    let mut bad = direct_bad;
-    loop {
-        let mut changed = false;
-        for (caller, callees) in &calls_of {
-            if !bad.contains(caller) && callees.iter().any(|c| bad.contains(c)) {
-                bad.insert(caller.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    bad
 }
 
 fn canonical_struct_ref(sref: &KRef, structs: &HashMap<KRef, DStruct>) -> KRef {
@@ -1821,7 +1101,11 @@ fn canonicalize_ty(
 
 /// Collect all concrete types that appear transitively inside any `#:layout packed` struct.
 /// Any parameter of a type NOT in this set is guaranteed naturally aligned.
-fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<Type> {
+fn compute_packed_inner_types(
+    sp: &SpecProg,
+    layout: &LayoutEnv<'_>,
+    scans: &[&scan::BodyScan],
+) -> HashSet<Type> {
     let mut seen: HashSet<Type> = HashSet::new();
 
     fn mark_inner(
@@ -1938,197 +1222,14 @@ fn compute_packed_inner_types(sp: &SpecProg, layout: &LayoutEnv<'_>) -> HashSet<
                 _ => {}
             }
         }
-        fn scan_expr(
-            e: &Expr,
-            sp: &SpecProg,
-            layout: &LayoutEnv<'_>,
-            scanned: &mut HashSet<Type>,
-            seen: &mut HashSet<Type>,
-        ) {
-            if let Some(ref t) = e.ty {
-                scan_ty(t, sp, layout, scanned, seen);
-            }
-            match &e.kind {
-                ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
-                    for b in bindings {
-                        if let Some(ref t) = b.ty_ann {
-                            scan_ty(t, sp, layout, scanned, seen);
-                        }
-                        scan_expr(&b.init, sp, layout, scanned, seen);
-                    }
-                    scan_expr(body, sp, layout, scanned, seen);
-                }
-                ExprKind::DestructStruct { type_args, field_types, target, body, .. } => {
-                    for t in type_args {
-                        scan_ty(t, sp, layout, scanned, seen);
-                    }
-                    for ft in field_types {
-                        scan_ty(ft, sp, layout, scanned, seen);
-                    }
-                    scan_expr(target, sp, layout, scanned, seen);
-                    scan_expr(body, sp, layout, scanned, seen);
-                }
-                ExprKind::If { cond, then_br, else_br } => {
-                    scan_expr(cond, sp, layout, scanned, seen);
-                    scan_expr(then_br, sp, layout, scanned, seen);
-                    scan_expr(else_br, sp, layout, scanned, seen);
-                }
-                ExprKind::Begin(es)
-                | ExprKind::ArrayMake(es)
-                | ExprKind::Recur { args: es, .. }
-                | ExprKind::Perform { args: es, .. }
-                | ExprKind::ActorSpawn { inits: es, .. } => {
-                    for x in es {
-                        scan_expr(x, sp, layout, scanned, seen);
-                    }
-                }
-                ExprKind::Call { type_args, args, .. }
-                | ExprKind::TailCall { type_args, args, .. }
-                | ExprKind::StructMake { type_args, field_exprs: args, .. }
-                | ExprKind::UnionMake { type_args, field_exprs: args, .. } => {
-                    for t in type_args {
-                        scan_ty(t, sp, layout, scanned, seen);
-                    }
-                    for a in args {
-                        scan_expr(a, sp, layout, scanned, seen);
-                    }
-                }
-                ExprKind::Prim { type_arg, args, .. } => {
-                    if let Some(ref t) = type_arg {
-                        scan_ty(t, sp, layout, scanned, seen);
-                    }
-                    for a in args {
-                        scan_expr(a, sp, layout, scanned, seen);
-                    }
-                }
-                ExprKind::Return(inner)
-                | ExprKind::Break { expr: inner, .. }
-                | ExprKind::Unsafe(inner)
-                | ExprKind::WithArena { body: inner, .. }
-                | ExprKind::WithEpoch(inner)
-                | ExprKind::Field { target: inner, .. }
-                | ExprKind::ArrayRepeat { val: inner, .. }
-                | ExprKind::Lambda { body: inner, .. } => scan_expr(inner, sp, layout, scanned, seen),
-                ExprKind::SetField { target, val, .. } => {
-                    scan_expr(target, sp, layout, scanned, seen);
-                    scan_expr(val, sp, layout, scanned, seen);
-                }
-                ExprKind::ArrayRef { target, index } | ExprKind::SliceRef { target, index } => {
-                    scan_expr(target, sp, layout, scanned, seen);
-                    scan_expr(index, sp, layout, scanned, seen);
-                }
-                ExprKind::ArraySet { target, index, val } | ExprKind::SliceSet { target, index, val } => {
-                    scan_expr(target, sp, layout, scanned, seen);
-                    scan_expr(index, sp, layout, scanned, seen);
-                    scan_expr(val, sp, layout, scanned, seen);
-                }
-                ExprKind::Match { target, arms, .. } => {
-                    scan_expr(target, sp, layout, scanned, seen);
-                    for arm in arms {
-                        for vt in &arm.var_types {
-                            scan_ty(vt, sp, layout, scanned, seen);
-                        }
-                        scan_expr(&arm.body, sp, layout, scanned, seen);
-                    }
-                }
-                ExprKind::Switch { target, arms, default } => {
-                    scan_expr(target, sp, layout, scanned, seen);
-                    for arm in arms {
-                        scan_expr(&arm.body, sp, layout, scanned, seen);
-                    }
-                    scan_expr(default, sp, layout, scanned, seen);
-                }
-                ExprKind::Dispatch { index, args, .. } => {
-                    scan_expr(index, sp, layout, scanned, seen);
-                    for a in args {
-                        scan_expr(a, sp, layout, scanned, seen);
-                    }
-                }
-                ExprKind::LetView { view, body, .. } => {
-                    match view {
-                        ViewExpr::Field(t, _)
-                        | ViewExpr::ArraySlice(t)
-                        | ViewExpr::BoxDeref(t)
-                        | ViewExpr::SharedDeref(t)
-                        | ViewExpr::InDeref(t)
-                        | ViewExpr::MaybeUninitDeref(t)
-                        | ViewExpr::Alias(t) => scan_expr(t, sp, layout, scanned, seen),
-                        ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
-                        ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                            scan_expr(t, sp, layout, scanned, seen);
-                            scan_expr(i, sp, layout, scanned, seen);
-                        }
-                        ViewExpr::SubSlice(t, s, l) => {
-                            scan_expr(t, sp, layout, scanned, seen);
-                            scan_expr(s, sp, layout, scanned, seen);
-                            scan_expr(l, sp, layout, scanned, seen);
-                        }
-                    }
-                    scan_expr(body, sp, layout, scanned, seen);
-                }
-                ExprKind::LetViewCall { args, body, .. } => {
-                    for a in args {
-                        scan_expr(a, sp, layout, scanned, seen);
-                    }
-                    scan_expr(body, sp, layout, scanned, seen);
-                }
-                ExprKind::ViewJoin { view_body, cont_body, .. } => {
-                    scan_expr(view_body, sp, layout, scanned, seen);
-                    scan_expr(cont_body, sp, layout, scanned, seen);
-                }
-                ExprKind::ViewYield { args, .. } => {
-                    for a in args {
-                        scan_expr(a, sp, layout, scanned, seen);
-                    }
-                }
-                ExprKind::ForIndex { bound, body, .. } => {
-                    scan_expr(bound, sp, layout, scanned, seen);
-                    scan_expr(body, sp, layout, scanned, seen);
-                }
-                ExprKind::Handle { body, clauses } => {
-                    scan_expr(body, sp, layout, scanned, seen);
-                    for cl in clauses {
-                        scan_expr(&cl.body, sp, layout, scanned, seen);
-                    }
-                }
-                ExprKind::Defer { cleanup, body } => {
-                    scan_expr(cleanup, sp, layout, scanned, seen);
-                    scan_expr(body, sp, layout, scanned, seen);
-                }
-                ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-                    scan_expr(actor, sp, layout, scanned, seen);
-                    for a in args {
-                        scan_expr(a, sp, layout, scanned, seen);
-                    }
-                }
-                ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
-                    scan_expr(actor, sp, layout, scanned, seen);
-                    for a in args {
-                        scan_expr(a, sp, layout, scanned, seen);
-                    }
-                    if let Some(t) = timeout {
-                        scan_expr(t, sp, layout, scanned, seen);
-                    }
-                    scan_expr(fallback, sp, layout, scanned, seen);
-                }
-                ExprKind::Var { .. }
-                | ExprKind::Int(_)
-                | ExprKind::Float(_)
-                | ExprKind::Bool(_)
-                | ExprKind::Unit
-                | ExprKind::Assert(_)
-                | ExprKind::SizeOf(_) | ExprKind::StructMakeNamed { .. }
-                | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
-                | ExprKind::StaticRef { .. } | ExprKind::TlsGet { .. } | ExprKind::CfnRef { .. } => {}
-                ExprKind::TlsSet { val, .. } => scan_expr(val, sp, layout, scanned, seen),
-            }
-        }
-        for sf in &sp.fns {
+        for (sf, scan) in sp.fns.iter().zip(scans.iter()) {
             for p in &sf.params {
                 scan_ty(&p.ty, sp, layout, &mut scanned, &mut seen);
             }
             scan_ty(&sf.ret_ty, sp, layout, &mut scanned, &mut seen);
-            scan_expr(&sf.body, sp, layout, &mut scanned, &mut seen);
+            for ty in &scan.composite_types {
+                scan_ty(ty, sp, layout, &mut scanned, &mut seen);
+            }
         }
     }
 
@@ -2559,34 +1660,16 @@ fn expr_accesses_any_field(e: &Expr, var_name: &str, top_fields: &HashSet<String
 // ============================================================================
 
 struct LowerCtx<'a> {
+    program: &'a Program<'a>,
     spec: &'a SpecProg,
-    ptr_size: usize,
     layout_cache: &'a LayoutCache,
-    checked: bool,
-    static_cpu_features: Option<u64>,
-    possible_cpu_features: u64,
-    trapped_loc_set: HashSet<LocKey>,
-    uncheckable_trapped_loc_set: HashSet<LocKey>,
-    abort_id_map: HashMap<KRef, i32>,
-    abort_layout_cache: HashMap<KRef, AbortLayout>,
     const_storage_cache: HashMap<KRef, (Vec<u8>, usize)>,
     global_storage_cache: HashMap<KRef, (CoreStorageScope, String, Vec<u8>, usize)>,
-    import_c_map: HashMap<String, &'a DImportC>,
-    dispatch_table_map: HashMap<String, &'a SpecDispatchTable>,
-    fn_abi_map: HashMap<String, FnAbi>,
-    cfn_addr_taken: HashSet<String>,
-    fn_may_unsafe: HashSet<String>,
-    packed_inner_types: HashSet<Type>,
-    ref_may_mutate_fns: HashSet<String>,
-    needed_rt_syms: BTreeSet<String>,
-    synth_drop_fns: HashMap<Type, String>,
-    synth_drop_names_used: HashSet<String>,
-    synth_drop_c_fns: Vec<CoreFn>,
-    synth_deliver_fns: HashMap<String, String>,
-    synth_deliver_c_fns: Vec<CoreFn>,
+    /// What the current function asked for so far.
+    trace: RefCell<Trace>,
     // Active per-function state:
     cur_fn_name: String,
-    cur_abi: Option<FnAbi>,
+    cur_abi: Option<FnAbi<'a>>,
     cur_addr_taken: HashSet<String>,
     tmp_counter: usize,
     reserved_names: HashSet<String>,
@@ -2599,35 +1682,194 @@ struct LowerCtx<'a> {
 }
 
 impl<'a> LowerCtx<'a> {
-    fn layout(&self) -> LayoutEnv<'a> {
-        LayoutEnv {
-            structs: (&self.spec.structs).into(),
-            unions: (&self.spec.unions).into(),
-            ptr_size: self.ptr_size,
-            cache: Some(self.layout_cache),
+    fn new(program: &'a Program<'a>, layout_cache: &'a LayoutCache) -> Self {
+        Self {
+            program,
+            spec: program.spec,
+            layout_cache,
+            const_storage_cache: HashMap::new(),
+            global_storage_cache: HashMap::new(),
+            trace: RefCell::default(),
+            cur_fn_name: String::new(),
+            cur_abi: None,
+            cur_addr_taken: HashSet::new(),
+            tmp_counter: 0,
+            reserved_names: HashSet::new(),
+            next_local_tag: -1,
+            handler_edges: Vec::new(),
+            var_meta_by_core: HashMap::new(),
+            view_join_carry_abort: HashMap::new(),
         }
+    }
+
+    /// Forget all that belongs to the function lowered before. Variables that lowering makes up
+    /// for this one do not get a name in `reserved`.
+    fn start_fn<'n>(&mut self, name: &str, reserved: impl IntoIterator<Item = &'n str>) {
+        self.cur_fn_name = name.to_string();
+        self.cur_abi = None;
+        self.cur_addr_taken.clear();
+        self.tmp_counter = 0;
+        self.reserved_names = reserved.into_iter().map(String::from).collect();
+        self.next_local_tag = -1;
+        self.handler_edges.clear();
+        self.var_meta_by_core.clear();
+        self.view_join_carry_abort.clear();
+    }
+
+    fn take_trace(&mut self) -> Trace {
+        std::mem::take(self.trace.get_mut())
+    }
+
+    /// How to call the function `name`, if the program has it.
+    fn abi(&self, name: &str) -> Option<&'a FnAbi<'a>> {
+        let found = self.program.fns.find(name);
+        let asked = found.map_or_else(|| Name::new(name), |(name, _, _)| name);
+        self.trace.borrow_mut().functions.insert(asked);
+        found.map(|(_, abi, _)| abi)
+    }
+
+    fn known_abi(&self, name: &str, loc: &Loc) -> Result<&'a FnAbi<'a>, String> {
+        self.abi(name).ok_or_else(|| {
+            format!("bedrock [lower]: {}: missing ABI for fn `{}`", loc, name)
+        })
+    }
+
+    /// Whether the function `name` may run unsafe or foreign code.
+    fn may_be_unsafe(&self, name: &str) -> bool {
+        self.abi(name);
+        self.program.fns.find(name).is_some_and(|(_, _, reach)| reach.may_be_unsafe)
+    }
+
+    /// Whether dropping a value of `ty` may run an unsafe or foreign `#:drop` function.
+    fn type_drop_may_be_unsafe(&self, ty: &Type, visiting: &mut HashSet<Type>) -> bool {
+        if self.spec.drop_fns.is_empty() || !visiting.insert(ty.clone()) {
+            return false;
+        }
+        let found = match ty {
+            Type::Struct(sref, targs) => {
+                let skey = canonical_struct_ref(sref, &self.spec.structs);
+                let mut bad = false;
+                if let Some(dfn) = self.spec.drop_fns.get(&(skey, targs.clone())) {
+                    self.trace.borrow_mut().drops.insert((skey, targs.clone()));
+                    bad = self.may_be_unsafe(dfn.as_str());
+                }
+                if !bad {
+                    if let Some(sdecl) = self.spec.structs.get(&skey) {
+                        let tenv: HashMap<String, Type> = sdecl
+                            .forall
+                            .iter()
+                            .cloned()
+                            .zip(targs.iter().cloned())
+                            .collect();
+                        for f in &sdecl.fields {
+                            let fty = if tenv.is_empty() {
+                                f.ty.clone()
+                            } else {
+                                f.ty.subst_types(&tenv)
+                            };
+                            if self.type_drop_may_be_unsafe(&fty, visiting) {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                bad
+            }
+            Type::Union(uref, targs) => {
+                let ukey = canonical_union_ref(uref, &self.spec.unions);
+                let mut bad = false;
+                if let Some(udecl) = self.spec.unions.get(&ukey) {
+                    let tenv: HashMap<String, Type> = udecl
+                        .forall
+                        .iter()
+                        .cloned()
+                        .zip(targs.iter().cloned())
+                        .collect();
+                    'outer: for v in &udecl.variants {
+                        for f in &v.fields {
+                            let fty = if tenv.is_empty() {
+                                f.ty.clone()
+                            } else {
+                                f.ty.subst_types(&tenv)
+                            };
+                            if self.type_drop_may_be_unsafe(&fty, visiting) {
+                                bad = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                bad
+            }
+            Type::Actor(aref) => {
+                self.type_drop_may_be_unsafe(&Type::Struct(*aref, Vec::new()), visiting)
+            }
+            Type::Array(e, _) | Type::Box(e) | Type::Shared(e) | Type::In(_, e) => {
+                self.type_drop_may_be_unsafe(e, visiting)
+            }
+            _ => false,
+        };
+        visiting.remove(ty);
+        found
+    }
+
+    /// Whether evaluating `e` may run unsafe or foreign code.
+    fn may_run_unsafe(&self, e: &Expr) -> bool {
+        let mut found = match &e.kind {
+            ExprKind::Unsafe(_)
+            | ExprKind::Lambda { .. }
+            | ExprKind::LetView { view: ViewExpr::MaybeUninitDeref(_), .. }
+            | ExprKind::ActorSend { .. }
+            | ExprKind::ActorAsk { .. }
+            | ExprKind::ActorAskOr { .. } => true,
+            ExprKind::Call { callee, .. } => {
+                let name = callee_name(callee);
+                self.program.import_c_map.contains_key(name) || self.may_be_unsafe(name)
+            }
+            ExprKind::TailCall { callee, .. } => self.may_be_unsafe(&callee.name),
+            ExprKind::Dispatch { table, .. } => {
+                let table = self.program.dispatch_table_map.get(table.name.as_str());
+                table.is_some_and(|t| t.entries.iter().any(|entry| self.may_be_unsafe(entry)))
+            }
+            ExprKind::Let { drops, .. } | ExprKind::DestructStruct { drops, .. } => drops
+                .iter()
+                .any(|d| self.type_drop_may_be_unsafe(&d.ty, &mut HashSet::new())),
+            ExprKind::Match { arms, .. } => arms.iter().any(|arm| {
+                arm.drops
+                    .iter()
+                    .any(|d| self.type_drop_may_be_unsafe(&d.ty, &mut HashSet::new()))
+            }),
+            _ => false,
+        };
+        e.for_each_child(&mut |child| found = found || self.may_run_unsafe(child));
+        found
+    }
+
+    fn layout(&self) -> LayoutEnv<'a> {
+        layout_env(self.spec, self.program.ptr_size, self.layout_cache)
     }
 
     fn need_rt(&mut self, sym: &str) {
-        self.needed_rt_syms.insert(sym.to_string());
+        self.trace.get_mut().runtime.insert(sym.to_string());
     }
 
     fn is_trapped_loc(&self, loc: &Loc) -> bool {
-        if self.trapped_loc_set.is_empty() {
+        if self.program.trapped_locs.is_empty() {
             return false;
         }
-        loc_key(loc).map_or(false, |k| self.trapped_loc_set.contains(&k))
+        loc_key(loc).map_or(false, |k| self.program.trapped_locs.contains(&k))
     }
 
     fn is_uncheckable_trapped_loc(&self, loc: &Loc) -> bool {
-        if self.uncheckable_trapped_loc_set.is_empty() {
+        if self.program.uncheckable_trapped_locs.is_empty() {
             return false;
         }
-        loc_key(loc).map_or(false, |k| self.uncheckable_trapped_loc_set.contains(&k))
+        loc_key(loc).map_or(false, |k| self.program.uncheckable_trapped_locs.contains(&k))
     }
 
     fn should_check(&self, loc: &Loc) -> bool {
-        self.checked || self.is_trapped_loc(loc)
+        self.program.checked || self.is_trapped_loc(loc)
     }
 
     fn fresh_tmp(&mut self, prefix: &str) -> String {
@@ -2646,7 +1888,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn canonical_effect_ref(&self, r: &KRef) -> KRef {
-        if self.spec.effects.contains_key(r) || self.abort_id_map.contains_key(r) {
+        if self.spec.effects.contains_key(r) || self.program.abort_id_map.contains_key(r) {
             return r.clone();
         }
         if let Some(k) = self
@@ -2659,6 +1901,7 @@ impl<'a> LowerCtx<'a> {
             return k.clone();
         }
         if let Some(k) = self
+            .program
             .abort_id_map
             .keys()
             .filter(|k| k.name == r.name)
@@ -2692,7 +1935,7 @@ impl<'a> LowerCtx<'a> {
 
     fn abort_id_of(&self, aref: &KRef) -> Result<i32, String> {
         let cr = self.canonical_effect_ref(aref);
-        self.abort_id_map
+        self.program.abort_id_map
             .get(&cr)
             .copied()
             .ok_or_else(|| format!("bedrock [lower]: unknown abort effect `{}`", aref.name))
@@ -2700,42 +1943,10 @@ impl<'a> LowerCtx<'a> {
 
     fn abort_layout_of(&mut self, aref: &KRef) -> Result<AbortLayout, String> {
         let cr = self.canonical_effect_ref(aref);
-        if let Some(al) = self.abort_layout_cache.get(&cr) {
-            return Ok(al.clone());
+        match self.program.abort_layouts.get(&cr) {
+            Some(known) => Ok(known.clone()),
+            None => compute_abort_layout_in(&cr, &self.spec.effects, &self.layout()),
         }
-        let ps = self
-            .spec
-            .effects
-            .get(&cr)
-            .map(|ed| ed.params.as_slice())
-            .unwrap_or(&[]);
-        let al = if ps.is_empty() {
-            AbortLayout {
-                size: 0,
-                align: 1,
-                fields: Vec::new(),
-            }
-        } else {
-            let layout = self.layout();
-            let mut off = 0usize;
-            let mut max_al = 1usize;
-            let mut fields = Vec::with_capacity(ps.len());
-            for p in ps {
-                let sz = layout.type_size(&p.ty)?;
-                let fal = layout.type_align(&p.ty)?.max(1);
-                let aoff = align_up(off, fal);
-                fields.push((p.ty.clone(), aoff, sz, fal));
-                off = aoff + sz;
-                max_al = max_al.max(fal);
-            }
-            AbortLayout {
-                size: align_up(off, max_al),
-                align: max_al,
-                fields,
-            }
-        };
-        self.abort_layout_cache.insert(cr, al.clone());
-        Ok(al)
     }
 
     fn const_storage_spec(&mut self, cref: &KRef) -> Result<(Vec<u8>, usize), String> {
@@ -2755,17 +1966,18 @@ impl<'a> LowerCtx<'a> {
         Ok((bs, al))
     }
 
-    fn resolve_global(&self, r: &KRef) -> Result<&'a DGlobal, String> {
+    fn resolve_global(&self, r: &KRef) -> Result<(KRef, &'a DGlobal), String> {
         if let Some(d) = self.spec.globals.get(r) {
-            return Ok(d);
+            return Ok((*r, d));
         }
-        if let Some((_, v)) = self
+        if let Some((k, v)) = self
             .spec
             .globals
             .iter()
-            .find(|(k, _)| k.name == r.name)
+            .filter(|(k, _)| k.name == r.name)
+            .min_by(|(a, _), (b, _)| a.mod_path.cmp(&b.mod_path))
         {
-            return Ok(v);
+            return Ok((*k, v));
         }
         Err(format!("bedrock [lower]: unknown global `{}`", r.name))
     }
@@ -2774,10 +1986,10 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         gref: &KRef,
     ) -> Result<(CoreStorageScope, String, Vec<u8>, usize), String> {
-        if let Some(cached) = self.global_storage_cache.get(gref) {
+        let (canon_ref, decl) = self.resolve_global(gref)?;
+        if let Some(cached) = self.global_storage_cache.get(&canon_ref) {
             return Ok(cached.clone());
         }
-        let decl = self.resolve_global(gref)?;
         let layout = self.layout();
         let sz = layout.type_size(&decl.ty)?;
         let al = layout.type_align(&decl.ty)?.max(1).min(4096);
@@ -2793,11 +2005,11 @@ impl<'a> LowerCtx<'a> {
         };
         let cname = format!(
             "{}::{}",
-            gref.mod_path.as_deref().unwrap_or(""),
-            gref.name
+            canon_ref.mod_path.as_deref().unwrap_or(""),
+            canon_ref.name
         );
         let entry = (scope, cname, bs, al);
-        self.global_storage_cache.insert(gref.clone(), entry.clone());
+        self.global_storage_cache.insert(canon_ref, entry.clone());
         Ok(entry)
     }
 
@@ -2849,10 +2061,6 @@ impl<'a> LowerCtx<'a> {
         Ok(align_up(esz, eal.max(1)))
     }
 
-    fn fn_safe_for_scoped_args(&self, callee: &str) -> bool {
-        !self.fn_may_unsafe.contains(callee)
-    }
-
     fn expr_cannot_abort(&self, ex: &Expr) -> bool {
         fn walk(
             ctx: &LowerCtx<'_>,
@@ -2882,7 +2090,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 ExprKind::Call { callee, args, .. } => {
                     let cn = callee_name(callee);
-                    let aborts_ok = match ctx.fn_abi_map.get(cn) {
+                    let aborts_ok = match ctx.abi(cn) {
                         None => true,
                         Some(cabi) => cabi.aborts.iter().all(|ab| handled.contains(ab)),
                     };
@@ -3069,19 +2277,18 @@ impl<'a> LowerCtx<'a> {
             | ExprKind::Field { .. }
             | ExprKind::ArrayRef { .. }
             | ExprKind::SliceRef { .. } => true,
-            ExprKind::Call { callee, .. } => self
-                .fn_abi_map
-                .get(callee_name(callee))
-                .map_or(false, |cabi| {
+            ExprKind::Call { callee, .. } => {
+                self.abi(callee_name(callee)).map_or(false, |cabi| {
                     cabi.tag_ty.is_none() && (cabi.sret || cabi.reg_ret.is_some())
-                }),
+                })
+            }
             ExprKind::Dispatch { table, tail, .. } => {
                 !*tail
                     && self
-                        .dispatch_table_map
+                        .program.dispatch_table_map
                         .get(table.name.as_str())
                         .and_then(|dt| dt.entries.first())
-                        .and_then(|e0| self.fn_abi_map.get(e0))
+                        .and_then(|e0| self.abi(e0))
                         .map_or(false, |cabi| {
                             cabi.tag_ty.is_none() && (cabi.sret || cabi.reg_ret.is_some())
                         })
@@ -3145,13 +2352,25 @@ impl<'a> LowerCtx<'a> {
         aref: &KRef,
         msg: &str,
         loc: &Loc,
-    ) -> Result<(String, FnAbi), String> {
-        let hname = format!("{}__on__{}", aref.name, msg);
-        let cabi = self
-            .fn_abi_map
-            .get(&hname)
-            .cloned()
-            .ok_or_else(|| format!("bedrock [lower]: {}: unknown actor handler `{}`", loc, hname))?;
+    ) -> Result<(String, FnAbi<'a>), String> {
+        let disambig = crate::kernel::specialize::actor_handler_name(aref, msg, true);
+        let (hname, cabi) = if aref.mod_path.is_some() {
+            if let Some(cabi) = self.abi(&disambig) {
+                (disambig, cabi.clone())
+            } else {
+                let plain = crate::kernel::specialize::actor_handler_name(aref, msg, false);
+                let cabi = self.abi(&plain).cloned().ok_or_else(|| {
+                    format!("bedrock [lower]: {}: unknown actor handler `{}`", loc, plain)
+                })?;
+                (plain, cabi)
+            }
+        } else {
+            let plain = crate::kernel::specialize::actor_handler_name(aref, msg, false);
+            let cabi = self.abi(&plain).cloned().ok_or_else(|| {
+                format!("bedrock [lower]: {}: unknown actor handler `{}`", loc, plain)
+            })?;
+            (plain, cabi)
+        };
         if cabi.tag_ty.is_some() {
             let ab_names: Vec<&str> = cabi.aborts.iter().map(|a| a.name.as_str()).collect();
             return Err(format!(
@@ -3200,554 +2419,505 @@ impl<'a> LowerCtx<'a> {
         if !any_drop {
             return Ok(None);
         }
-        let aref_cl = aref.clone();
-        let hname = self.get_or_make_synth_drop(&Type::Actor(aref.clone()), move |ctx, p_atom| {
-            let dloc = Loc::unknown();
-            let decl = ctx.layout().resolve_struct(&aref_cl)?.clone();
-            let sinfo = ctx.layout().struct_layout(&aref_cl, &[])?;
-            let mut exprs = Vec::new();
-            for f in decl.fields.iter().rev() {
-                let fty = sinfo.field_types[&f.name].clone();
-                if !ctx.layout().needs_drop(&fty) {
-                    continue;
-                }
-                let foff = sinfo.field_offsets[&f.name];
-                let faddr = inbounds_off(p_atom.clone(), foff, dloc.clone());
-                let fd = if fty.is_aggregate() {
-                    ctx.emit_drop_value(faddr, &fty, dloc.clone(), None)?
-                } else {
-                    let fv = ctx.fresh_tmp("af_drop");
-                    let cty = type_to_core_scalar(&fty)?;
-                    let fal = ctx.layout().type_align(&fty)?.max(1);
-                    let d_fv =
-                        ctx.emit_drop_value(var_atom(&fv, cty), &fty, dloc.clone(), None)?;
-                    CoreExpr::Let {
-                        name: fv,
-                        ty: cty,
-                        rhs: Box::new(CoreExpr::Load {
-                            ty: cty,
-                            addr: Box::new(faddr),
-                            align: fal,
-                            loc: dloc.clone(),
-                        }),
-                        body: Box::new(d_fv),
-                        loc: dloc.clone(),
-                    }
-                };
-                exprs.push(fd);
+        Ok(Some(self.helper(Helper::DropActor(*aref))))
+    }
+
+    fn actor_drop_body(&mut self, aref: &KRef, p_atom: CoreExpr) -> Result<CoreExpr, String> {
+        self.need_rt("bedrock_free");
+        let dloc = Loc::unknown();
+        let decl = self.layout().resolve_struct(aref)?.clone();
+        let sinfo = self.layout().struct_layout(aref, &[])?;
+        let mut exprs = Vec::new();
+        for f in decl.fields.iter().rev() {
+            let fty = sinfo.field_types[&f.name].clone();
+            if !self.layout().needs_drop(&fty) {
+                continue;
             }
-            exprs.push(CoreExpr::CallC {
-                fn_name: "bedrock_free".to_string(),
-                args: vec![p_atom],
-                ret_type: CoreType::Void,
-                loc: dloc.clone(),
-            });
-            Ok(c_seq(exprs, dloc))
-        })?;
-        Ok(Some(hname))
+            let foff = sinfo.field_offsets[&f.name];
+            let faddr = inbounds_off(p_atom.clone(), foff, dloc.clone());
+            let fd = if fty.is_aggregate() {
+                self.emit_drop_value(faddr, &fty, dloc.clone(), None)?
+            } else {
+                let fv = self.fresh_tmp("af_drop");
+                let cty = type_to_core_scalar(&fty)?;
+                let fal = self.layout().type_align(&fty)?.max(1);
+                let d_fv =
+                    self.emit_drop_value(var_atom(&fv, cty), &fty, dloc.clone(), None)?;
+                CoreExpr::Let {
+                    name: fv,
+                    ty: cty,
+                    rhs: Box::new(CoreExpr::Load {
+                        ty: cty,
+                        addr: Box::new(faddr),
+                        align: fal,
+                        loc: dloc.clone(),
+                    }),
+                    body: Box::new(d_fv),
+                    loc: dloc.clone(),
+                }
+            };
+            exprs.push(fd);
+        }
+        exprs.push(CoreExpr::CallC {
+            fn_name: "bedrock_free".to_string(),
+            args: vec![p_atom],
+            ret_type: CoreType::Void,
+            loc: dloc.clone(),
+        });
+        Ok(c_seq(exprs, dloc))
     }
 
     /// Synthesize/reuse a `CoreFn` destructor for an orphaned timed-ask reply slot
     /// holding a value of type `ty` at `__drop_ptr`.
-    fn get_or_make_reply_drop(&mut self, ty: &Type) -> Result<String, String> {
-        let key_ty = Type::Ptr(Box::new(ty.clone()));
-        let rty = ty.clone();
-        self.get_or_make_synth_drop(&key_ty, move |ctx, p_atom| {
-            let dloc = Loc::unknown();
-            if rty.is_aggregate() {
-                ctx.emit_drop_value(p_atom, &rty, dloc, None)
-            } else {
-                let rv = ctx.fresh_tmp("rep_drop");
-                let cty = type_to_core_scalar(&rty)?;
-                let ral = ctx.layout().type_align(&rty)?.max(1);
-                let d_rv = ctx.emit_drop_value(var_atom(&rv, cty), &rty, dloc.clone(), None)?;
-                Ok(CoreExpr::Let {
-                    name: rv,
-                    ty: cty,
-                    rhs: Box::new(CoreExpr::Load {
-                        ty: cty,
-                        addr: Box::new(p_atom),
-                        align: ral,
-                        loc: dloc.clone(),
-                    }),
-                    body: Box::new(d_rv),
-                    loc: dloc,
-                })
-            }
-        })
+    fn get_or_make_reply_drop(&mut self, ty: &Type) -> String {
+        self.helper(Helper::DropReply(ty.clone()))
     }
 
-    fn get_or_make_deliver(
-        &mut self,
-        hname: &str,
-        cabi: &FnAbi,
-        loc: &Loc,
-    ) -> Result<String, String> {
-        if let Some(existing) = self.synth_deliver_fns.get(hname) {
-            return Ok(existing.clone());
+    fn reply_drop_body(&mut self, rty: &Type, p_atom: CoreExpr) -> Result<CoreExpr, String> {
+        let dloc = Loc::unknown();
+        if rty.is_aggregate() {
+            self.emit_drop_value(p_atom, rty, dloc, None)
+        } else {
+            let rv = self.fresh_tmp("rep_drop");
+            let cty = type_to_core_scalar(rty)?;
+            let ral = self.layout().type_align(rty)?.max(1);
+            let d_rv = self.emit_drop_value(var_atom(&rv, cty), rty, dloc.clone(), None)?;
+            Ok(CoreExpr::Let {
+                name: rv,
+                ty: cty,
+                rhs: Box::new(CoreExpr::Load {
+                    ty: cty,
+                    addr: Box::new(p_atom),
+                    align: ral,
+                    loc: dloc.clone(),
+                }),
+                body: Box::new(d_rv),
+                loc: dloc,
+            })
         }
-        let dname = format!("{}__deliver", hname);
-        self.synth_deliver_fns
-            .insert(hname.to_string(), dname.clone());
+    }
 
-        let saved_tmp = std::mem::replace(&mut self.tmp_counter, 0);
-        let saved_res = std::mem::replace(
-            &mut self.reserved_names,
-            ["__actor", "__env", "__reply_out", "__run"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        );
-        let saved_fn = std::mem::replace(&mut self.cur_fn_name, String::new());
+    /// Lower the function that runs or drops the message with arguments in `__env`. It calls
+    /// `hname`, the actor's handler.
+    fn lower_deliver(&mut self, name: String, hname: &str, loc: &Loc) -> Result<CoreFn, String> {
+        self.start_fn("", ["__actor", "__env", "__reply_out", "__run"]);
+        let cabi = self.known_abi(hname, loc)?;
+        let mparams = if cabi.k_params.is_empty() {
+            &[][..]
+        } else {
+            &cabi.k_params[1..]
+        };
+        let (offs, _sz, _al) = self.msg_env_layout(mparams)?;
+        let self_atom = var_atom("__actor", CoreType::Ptr);
+        let env_atom = var_atom("__env", CoreType::Ptr);
+        let reply_out_atom = var_atom("__reply_out", CoreType::Ptr);
+        let run_atom = var_atom("__run", CoreType::I32);
+        let rty = cabi.ret_type.clone();
 
-        let res = (|| -> Result<CoreFn, String> {
-            let mparams = if cabi.k_params.is_empty() {
-                &[][..]
-            } else {
-                &cabi.k_params[1..]
-            };
-            let (offs, _sz, _al) = self.msg_env_layout(mparams)?;
-            let self_atom = var_atom("__actor", CoreType::Ptr);
-            let env_atom = var_atom("__env", CoreType::Ptr);
-            let reply_out_atom = var_atom("__reply_out", CoreType::Ptr);
-            let run_atom = var_atom("__run", CoreType::I32);
-            let rty = cabi.ret_type.clone();
-
-            let mut arg_atoms: Vec<CoreExpr> = Vec::with_capacity(mparams.len());
-            let mut bindings: Vec<(String, CoreType, CoreExpr)> = Vec::new();
-            for (p, off_opt) in mparams.iter().zip(offs.iter()) {
-                match off_opt {
-                    None => arg_atoms.push(int_atom(0, CoreType::I8)),
-                    Some(o) => {
-                        let addr = inbounds_off(env_atom.clone(), *o, loc.clone());
-                        let t = self.fresh_tmp("darg");
-                        if p.ty.is_aggregate() {
-                            bindings.push((t.clone(), CoreType::Ptr, addr));
-                            arg_atoms.push(var_atom(t, CoreType::Ptr));
-                        } else {
-                            let cty = type_to_core_scalar(&p.ty)?;
-                            let pal = self.layout().type_align(&p.ty)?.max(1);
-                            bindings.push((
-                                t.clone(),
-                                cty,
-                                CoreExpr::Load {
-                                    ty: cty,
-                                    addr: Box::new(addr),
-                                    align: pal,
-                                    loc: loc.clone(),
-                                },
-                            ));
-                            arg_atoms.push(var_atom(t, cty));
-                        }
+        let mut arg_atoms: Vec<CoreExpr> = Vec::with_capacity(mparams.len());
+        let mut bindings: Vec<(String, CoreType, CoreExpr)> = Vec::new();
+        for (p, off_opt) in mparams.iter().zip(offs.iter()) {
+            match off_opt {
+                None => arg_atoms.push(int_atom(0, CoreType::I8)),
+                Some(o) => {
+                    let addr = inbounds_off(env_atom.clone(), *o, loc.clone());
+                    let t = self.fresh_tmp("darg");
+                    if p.ty.is_aggregate() {
+                        bindings.push((t.clone(), CoreType::Ptr, addr));
+                        arg_atoms.push(var_atom(t, CoreType::Ptr));
+                    } else {
+                        let cty = type_to_core_scalar(&p.ty)?;
+                        let pal = self.layout().type_align(&p.ty)?.max(1);
+                        bindings.push((
+                            t.clone(),
+                            cty,
+                            CoreExpr::Load {
+                                ty: cty,
+                                addr: Box::new(addr),
+                                align: pal,
+                                loc: loc.clone(),
+                            },
+                        ));
+                        arg_atoms.push(var_atom(t, cty));
                     }
                 }
             }
+        }
 
-            // Build the `run == 0` branch: drop every resource argument unpacked from `__env`.
-            let mut arg_drops = Vec::new();
-            for (p, aa) in mparams.iter().zip(arg_atoms.iter()).rev() {
-                if self.layout().needs_drop(&p.ty) {
-                    arg_drops.push(self.emit_drop_value(aa.clone(), &p.ty, loc.clone(), None)?);
-                }
+        // Build the `run == 0` branch: drop every resource argument unpacked from `__env`.
+        let mut arg_drops = Vec::new();
+        for (p, aa) in mparams.iter().zip(arg_atoms.iter()).rev() {
+            if self.layout().needs_drop(&p.ty) {
+                arg_drops.push(self.emit_drop_value(aa.clone(), &p.ty, loc.clone(), None)?);
             }
-            let drop_args_br = if arg_drops.is_empty() {
-                empty_begin(loc.clone())
-            } else {
-                c_seq(arg_drops, loc.clone())
-            };
+        }
+        let drop_args_br = if arg_drops.is_empty() {
+            empty_begin(loc.clone())
+        } else {
+            c_seq(arg_drops, loc.clone())
+        };
 
-            let mut call_args = Vec::with_capacity(1 + arg_atoms.len());
-            call_args.push(self_atom);
-            call_args.extend(arg_atoms);
+        let mut call_args = Vec::with_capacity(1 + arg_atoms.len());
+        call_args.push(self_atom);
+        call_args.extend(arg_atoms);
 
-            let is_res = self.layout().needs_drop(&rty);
-            let has_reply_cond = CoreExpr::BinOp {
-                op: CoreBinOp::Ne,
-                ty: CoreType::Ptr,
-                lhs: Box::new(reply_out_atom.clone()),
-                rhs: Box::new(CoreExpr::Atom(CoreAtom::Null)),
+        let is_res = self.layout().needs_drop(&rty);
+        let has_reply_cond = CoreExpr::BinOp {
+            op: CoreBinOp::Ne,
+            ty: CoreType::Ptr,
+            lhs: Box::new(reply_out_atom.clone()),
+            rhs: Box::new(CoreExpr::Atom(CoreAtom::Null)),
+            loc: loc.clone(),
+        };
+        let run_br = if cabi.sret {
+            let mut direct_args = call_args.clone();
+            direct_args.push(reply_out_atom.clone());
+            let direct_call = CoreExpr::Call {
+                fn_name: hname.to_string(),
+                args: direct_args,
+                ret_types: Vec::new(),
+                musttail: false,
                 loc: loc.clone(),
             };
-            let run_br = if cabi.sret {
-                let mut direct_args = call_args.clone();
-                direct_args.push(reply_out_atom.clone());
-                let direct_call = CoreExpr::Call {
-                    fn_name: hname.to_string(),
-                    args: direct_args,
-                    ret_types: Vec::new(),
-                    musttail: false,
-                    loc: loc.clone(),
-                };
-                let sl = self.fresh_tmp("dsret");
-                let rsz = self.layout().type_size(&rty)?.max(1);
-                let ral = self.layout().type_align(&rty)?.max(1);
-                let mut discard_args = call_args;
-                discard_args.push(var_atom(&sl, CoreType::Ptr));
-                let drop_ce = if is_res {
-                    self.emit_drop_value(var_atom(&sl, CoreType::Ptr), &rty, loc.clone(), None)?
-                } else {
-                    empty_begin(loc.clone())
-                };
-                let discard_br = CoreExpr::Let {
-                    name: sl,
-                    ty: CoreType::Ptr,
-                    rhs: Box::new(CoreExpr::StackSlot {
-                        size: rsz,
-                        align: ral,
-                        loc: loc.clone(),
-                    }),
-                    body: Box::new(c_seq(
-                        vec![
-                            CoreExpr::Call {
-                                fn_name: hname.to_string(),
-                                args: discard_args,
-                                ret_types: Vec::new(),
-                                musttail: false,
-                                loc: loc.clone(),
-                            },
-                            drop_ce,
-                        ],
-                        loc.clone(),
-                    )),
-                    loc: loc.clone(),
-                };
-                CoreExpr::If {
-                    cond: Box::new(has_reply_cond),
-                    then_br: Box::new(direct_call),
-                    else_br: Box::new(discard_br),
-                    tys: Vec::new(),
-                    loc: loc.clone(),
-                }
-            } else if cabi.ret_types.is_empty() {
-                CoreExpr::Call {
-                    fn_name: hname.to_string(),
-                    args: call_args,
-                    ret_types: Vec::new(),
-                    musttail: false,
-                    loc: loc.clone(),
-                }
+            let sl = self.fresh_tmp("dsret");
+            let rsz = self.layout().type_size(&rty)?.max(1);
+            let ral = self.layout().type_align(&rty)?.max(1);
+            let mut discard_args = call_args;
+            discard_args.push(var_atom(&sl, CoreType::Ptr));
+            let drop_ce = if is_res {
+                self.emit_drop_value(var_atom(&sl, CoreType::Ptr), &rty, loc.clone(), None)?
             } else {
-                let rcty = cabi.ret_types[0];
-                let ral = self.layout().type_align(&rty)?.max(1);
-                let r = self.fresh_tmp("dres");
-                let store_ce = CoreExpr::Store {
-                    ty: rcty,
-                    addr: Box::new(reply_out_atom),
-                    val: Box::new(var_atom(&r, rcty)),
+                empty_begin(loc.clone())
+            };
+            let discard_br = CoreExpr::Let {
+                name: sl,
+                ty: CoreType::Ptr,
+                rhs: Box::new(CoreExpr::StackSlot {
+                    size: rsz,
                     align: ral,
                     loc: loc.clone(),
-                };
-                let drop_ce = if is_res {
-                    self.emit_drop_value(var_atom(&r, rcty), &rty, loc.clone(), None)?
-                } else {
-                    empty_begin(loc.clone())
-                };
-                CoreExpr::Let {
-                    name: r,
-                    ty: rcty,
-                    rhs: Box::new(CoreExpr::Call {
-                        fn_name: hname.to_string(),
-                        args: call_args,
-                        ret_types: cabi.ret_types.clone(),
-                        musttail: false,
-                        loc: loc.clone(),
-                    }),
-                    body: Box::new(CoreExpr::If {
-                        cond: Box::new(has_reply_cond),
-                        then_br: Box::new(store_ce),
-                        else_br: Box::new(drop_ce),
-                        tys: Vec::new(),
-                        loc: loc.clone(),
-                    }),
-                    loc: loc.clone(),
-                }
-            };
-
-            let inner = c_seq(
-                vec![
-                    CoreExpr::If {
-                        cond: Box::new(CoreExpr::BinOp {
-                            op: CoreBinOp::Ne,
-                            ty: CoreType::I32,
-                            lhs: Box::new(run_atom),
-                            rhs: Box::new(int_atom(0, CoreType::I32)),
+                }),
+                body: Box::new(c_seq(
+                    vec![
+                        CoreExpr::Call {
+                            fn_name: hname.to_string(),
+                            args: discard_args,
+                            ret_types: Vec::new(),
+                            musttail: false,
                             loc: loc.clone(),
-                        }),
-                        then_br: Box::new(run_br),
-                        else_br: Box::new(drop_args_br),
-                        tys: Vec::new(),
-                        loc: loc.clone(),
-                    },
-                    CoreExpr::Return {
-                        vals: Vec::new(),
-                        loc: loc.clone(),
-                    },
-                ],
-                loc.clone(),
-            );
-
-            let mut body = inner;
-            for (bn, bt, brhs) in bindings.into_iter().rev() {
-                body = CoreExpr::Let {
-                    name: bn,
-                    ty: bt,
-                    rhs: Box::new(brhs),
-                    body: Box::new(body),
-                    loc: loc.clone(),
-                };
-            }
-
-            Ok(CoreFn {
-                name: dname.clone(),
-                export: false,
-                params: vec![
-                    ("__actor".to_string(), CoreType::Ptr),
-                    ("__env".to_string(), CoreType::Ptr),
-                    ("__reply_out".to_string(), CoreType::Ptr),
-                    ("__run".to_string(), CoreType::I32),
-                ],
-                ret_types: Vec::new(),
-                body,
+                        },
+                        drop_ce,
+                    ],
+                    loc.clone(),
+                )),
                 loc: loc.clone(),
-                attrs: CoreFnAttrs::default(),
-            })
-        })();
+            };
+            CoreExpr::If {
+                cond: Box::new(has_reply_cond),
+                then_br: Box::new(direct_call),
+                else_br: Box::new(discard_br),
+                tys: Vec::new(),
+                loc: loc.clone(),
+            }
+        } else if cabi.ret_types.is_empty() {
+            CoreExpr::Call {
+                fn_name: hname.to_string(),
+                args: call_args,
+                ret_types: Vec::new(),
+                musttail: false,
+                loc: loc.clone(),
+            }
+        } else {
+            let rcty = cabi.ret_types[0];
+            let ral = self.layout().type_align(&rty)?.max(1);
+            let r = self.fresh_tmp("dres");
+            let store_ce = CoreExpr::Store {
+                ty: rcty,
+                addr: Box::new(reply_out_atom),
+                val: Box::new(var_atom(&r, rcty)),
+                align: ral,
+                loc: loc.clone(),
+            };
+            let drop_ce = if is_res {
+                self.emit_drop_value(var_atom(&r, rcty), &rty, loc.clone(), None)?
+            } else {
+                empty_begin(loc.clone())
+            };
+            CoreExpr::Let {
+                name: r,
+                ty: rcty,
+                rhs: Box::new(CoreExpr::Call {
+                    fn_name: hname.to_string(),
+                    args: call_args,
+                    ret_types: cabi.ret_types.clone(),
+                    musttail: false,
+                    loc: loc.clone(),
+                }),
+                body: Box::new(CoreExpr::If {
+                    cond: Box::new(has_reply_cond),
+                    then_br: Box::new(store_ce),
+                    else_br: Box::new(drop_ce),
+                    tys: Vec::new(),
+                    loc: loc.clone(),
+                }),
+                loc: loc.clone(),
+            }
+        };
 
-        self.tmp_counter = saved_tmp;
-        self.reserved_names = saved_res;
-        self.cur_fn_name = saved_fn;
+        let inner = c_seq(
+            vec![
+                CoreExpr::If {
+                    cond: Box::new(CoreExpr::BinOp {
+                        op: CoreBinOp::Ne,
+                        ty: CoreType::I32,
+                        lhs: Box::new(run_atom),
+                        rhs: Box::new(int_atom(0, CoreType::I32)),
+                        loc: loc.clone(),
+                    }),
+                    then_br: Box::new(run_br),
+                    else_br: Box::new(drop_args_br),
+                    tys: Vec::new(),
+                    loc: loc.clone(),
+                },
+                CoreExpr::Return {
+                    vals: Vec::new(),
+                    loc: loc.clone(),
+                },
+            ],
+            loc.clone(),
+        );
 
-        let cfn = res?;
-        self.synth_deliver_c_fns.push(cfn);
-        Ok(dname)
+        let mut body = inner;
+        for (bn, bt, brhs) in bindings.into_iter().rev() {
+            body = CoreExpr::Let {
+                name: bn,
+                ty: bt,
+                rhs: Box::new(brhs),
+                body: Box::new(body),
+                loc: loc.clone(),
+            };
+        }
+
+        Ok(CoreFn {
+            name,
+            export: false,
+            params: vec![
+                ("__actor".to_string(), CoreType::Ptr),
+                ("__env".to_string(), CoreType::Ptr),
+                ("__reply_out".to_string(), CoreType::Ptr),
+                ("__run".to_string(), CoreType::I32),
+            ],
+            ret_types: Vec::new(),
+            body: body.into(),
+            loc: loc.clone(),
+            attrs: CoreFnAttrs::default(),
+        })
     }
 
     // ------------------------------------------------------------------------
     // Drop Code Generation & Synthesis
     // ------------------------------------------------------------------------
 
-    fn find_drop_fn_name(&self, sref: &KRef, targs: &[Type]) -> Result<Option<String>, String> {
-        let decl = self.layout().resolve_struct(sref)?;
-        let Some(ref dfn) = decl.drop_fn else {
+    fn find_drop_fn_name(&mut self, sref: &KRef, targs: &[Type]) -> Result<Option<String>, String> {
+        if self.layout().resolve_struct(sref)?.drop_fn.is_none() {
             return Ok(None);
-        };
-        let mangled = mangle_drop_fn_name(&dfn.name, targs);
-        if self.fn_abi_map.contains_key(&mangled) {
-            Ok(Some(mangled))
-        } else if self.fn_abi_map.contains_key(dfn.name.as_str()) {
-            Ok(Some(dfn.name.to_string()))
-        } else {
-            Ok(None)
+        }
+        let instance = (*sref, targs.to_vec());
+        let known = self.spec.drop_fns.get(&instance);
+        self.trace.get_mut().drops.insert(instance);
+        match known {
+            Some(name) => Ok(Some(name.to_string())),
+            None => Err(format!(
+                "bedrock [lower]: the `#:drop` function of `{}` was not specialized",
+                Type::Struct(*sref, targs.to_vec())
+            )),
         }
     }
 
-    fn get_or_make_synth_drop<F>(&mut self, raw_ty: &Type, build_body: F) -> Result<String, String>
-    where
-        F: FnOnce(&mut LowerCtx<'a>, CoreExpr) -> Result<CoreExpr, String>,
-    {
-        let ty = canonicalize_ty(raw_ty, &self.spec.structs, &self.spec.unions);
-        if let Some(existing) = self.synth_drop_fns.get(&ty) {
-            return Ok(existing.clone());
+    /// The name of a function that is made up here, which is then part of the program.
+    fn helper(&mut self, helper: Helper) -> String {
+        let name = helper.name(self.spec);
+        let helpers = &mut self.trace.get_mut().helpers;
+        if !helpers.contains(&helper) {
+            helpers.push(helper);
         }
-        let h_full = sha256_hex(format!("bedrock-drop/v1:{:?}", ty).as_bytes());
-        let h = &h_full[..12];
-        let base = format!("__bedrock_drop_{}", h);
-        let hname = if !self.synth_drop_names_used.contains(&base) {
-            base
-        } else {
-            let mut n = 2usize;
-            loop {
-                let cand = format!("__bedrock_drop_{}_{}", h, n);
-                if !self.synth_drop_names_used.contains(&cand) {
-                    break cand;
-                }
-                n += 1;
+        name
+    }
+
+    fn lower_helper(&mut self, helper: &Helper) -> Result<CoreFn, String> {
+        let name = helper.name(self.spec);
+        if let Helper::Deliver { handler, loc } = helper {
+            return self.lower_deliver(name, handler, loc);
+        }
+        self.start_fn("", ["__drop_ptr"]);
+        let ptr = var_atom("__drop_ptr", CoreType::Ptr);
+        let inner = match helper {
+            Helper::Drop(Type::Shared(elem)) => self.shared_drop_body(elem, ptr)?,
+            Helper::Drop(Type::Box(elem)) => self.box_drop_body(elem, ptr)?,
+            Helper::DropActor(actor) => self.actor_drop_body(actor, ptr)?,
+            Helper::DropReply(ty) => self.reply_drop_body(ty, ptr)?,
+            Helper::Drop(_) | Helper::Deliver { .. } => {
+                return Err(format!("bedrock [lower]: internal error: cannot make {helper:?}"));
             }
         };
-        self.synth_drop_names_used.insert(hname.clone());
-        // Register BEFORE building body to break recursive type cycles!
-        self.synth_drop_fns.insert(ty, hname.clone());
-
-        let saved_tmp = std::mem::replace(&mut self.tmp_counter, 0);
-        let saved_res = std::mem::replace(
-            &mut self.reserved_names,
-            ["__drop_ptr"].into_iter().map(String::from).collect(),
-        );
-        let saved_fn = std::mem::replace(&mut self.cur_fn_name, String::new());
-
-        let body_res = build_body(self, var_atom("__drop_ptr", CoreType::Ptr));
-
-        self.tmp_counter = saved_tmp;
-        self.reserved_names = saved_res;
-        self.cur_fn_name = saved_fn;
-
-        let inner = body_res?;
         let dloc = Loc::unknown();
-        let hbody = c_seq(
-            vec![
-                inner,
-                CoreExpr::Return {
-                    vals: Vec::new(),
-                    loc: dloc.clone(),
-                },
-            ],
-            dloc.clone(),
-        );
-        self.synth_drop_c_fns.push(CoreFn {
-            name: hname.clone(),
+        let ret = CoreExpr::Return { vals: Vec::new(), loc: dloc.clone() };
+        Ok(CoreFn {
+            name,
             export: false,
             params: vec![("__drop_ptr".to_string(), CoreType::Ptr)],
             ret_types: Vec::new(),
-            body: hbody,
+            body: c_seq(vec![inner, ret], dloc.clone()).into(),
             loc: dloc,
             attrs: CoreFnAttrs::default(),
-        });
-        Ok(hname)
+        })
     }
 
     /// Synthesize/reuse a `CoreFn` destructor for `(Shared elem)`:
     /// decrements atomic refcount (`AcqRel`); if `old_rc == 1`, recursively drops `elem`
     /// (if resource) and frees the `Shared` allocation via `bedrock_free`.
     fn get_or_make_shared_drop(&mut self, ty: &Type) -> Result<String, String> {
-        let Type::Shared(elem) = ty else {
-            return Err(format!("bedrock [lower]: expected Shared type, got {}", ty));
-        };
-        let elem = (**elem).clone();
+        match ty {
+            Type::Shared(_) => Ok(self.helper(Helper::Drop(ty.clone()))),
+            _ => Err(format!("bedrock [lower]: expected Shared type, got {}", ty)),
+        }
+    }
+
+    fn shared_drop_body(&mut self, elem: &Type, p_atom: CoreExpr) -> Result<CoreExpr, String> {
         self.need_rt("bedrock_free");
-        let (_tsz, _tal, val_off) = self.layout().shared_header_layout(&elem)?;
-        self.get_or_make_synth_drop(ty, move |ctx, p_atom| {
-            let loc = Loc::unknown();
-            let old_rc = ctx.fresh_tmp("sh_old");
-            let vptr = inbounds_off(p_atom.clone(), val_off, loc.clone());
-            let inner_drop = if ctx.layout().needs_drop(&elem) {
-                if elem.is_aggregate() {
-                    ctx.emit_drop_value(vptr, &elem, loc.clone(), None)?
-                } else {
-                    let iv = ctx.fresh_tmp("sh_inner");
-                    let ecty = type_to_core_scalar(&elem)?;
-                    let eal = ctx.layout().type_align(&elem)?.max(1);
-                    let drop_iv = ctx.emit_drop_value(var_atom(&iv, ecty), &elem, loc.clone(), None)?;
-                    CoreExpr::Let {
-                        name: iv,
-                        ty: ecty,
-                        rhs: Box::new(CoreExpr::Load {
-                            ty: ecty,
-                            addr: Box::new(vptr),
-                            align: eal,
-                            loc: loc.clone(),
-                        }),
-                        body: Box::new(drop_iv),
-                        loc: loc.clone(),
-                    }
-                }
+        let (_tsz, _tal, val_off) = self.layout().shared_header_layout(elem)?;
+        let loc = Loc::unknown();
+        let old_rc = self.fresh_tmp("sh_old");
+        let vptr = inbounds_off(p_atom.clone(), val_off, loc.clone());
+        let inner_drop = if self.layout().needs_drop(elem) {
+            if elem.is_aggregate() {
+                self.emit_drop_value(vptr, elem, loc.clone(), None)?
             } else {
-                empty_begin(loc.clone())
-            };
-            let acq_rc = ctx.fresh_tmp("sh_acq");
-            Ok(CoreExpr::Let {
-                name: old_rc.clone(),
+                let iv = self.fresh_tmp("sh_inner");
+                let ecty = type_to_core_scalar(elem)?;
+                let eal = self.layout().type_align(elem)?.max(1);
+                let drop_iv = self.emit_drop_value(var_atom(&iv, ecty), elem, loc.clone(), None)?;
+                CoreExpr::Let {
+                    name: iv,
+                    ty: ecty,
+                    rhs: Box::new(CoreExpr::Load {
+                        ty: ecty,
+                        addr: Box::new(vptr),
+                        align: eal,
+                        loc: loc.clone(),
+                    }),
+                    body: Box::new(drop_iv),
+                    loc: loc.clone(),
+                }
+            }
+        } else {
+            empty_begin(loc.clone())
+        };
+        let acq_rc = self.fresh_tmp("sh_acq");
+        Ok(CoreExpr::Let {
+            name: old_rc.clone(),
+            ty: CoreType::I64,
+            rhs: Box::new(CoreExpr::AtomicRmw {
+                op: CoreAtomicRmwOp::Sub,
                 ty: CoreType::I64,
-                rhs: Box::new(CoreExpr::AtomicRmw {
-                    op: CoreAtomicRmwOp::Sub,
-                    ty: CoreType::I64,
-                    addr: Box::new(p_atom.clone()),
-                    delta: Box::new(int_atom(1, CoreType::I64)),
-                    order: CoreAtomicOrder::Release,
-                    loc: loc.clone(),
-                }),
-                body: Box::new(CoreExpr::If {
-                    cond: Box::new(CoreExpr::UnOp {
-                        op: CoreUnOp::ExpectFalse,
-                        from_ty: CoreType::I1,
-                        to_ty: CoreType::I1,
-                        arg: Box::new(CoreExpr::BinOp {
-                            op: CoreBinOp::Eq,
-                            ty: CoreType::I64,
-                            lhs: Box::new(var_atom(old_rc, CoreType::I64)),
-                            rhs: Box::new(int_atom(1, CoreType::I64)),
-                            loc: loc.clone(),
-                        }),
-                        loc: loc.clone(),
-                    }),
-                    then_br: Box::new(CoreExpr::Let {
-                        name: acq_rc,
+                addr: Box::new(p_atom.clone()),
+                delta: Box::new(int_atom(1, CoreType::I64)),
+                order: CoreAtomicOrder::Release,
+                loc: loc.clone(),
+            }),
+            body: Box::new(CoreExpr::If {
+                cond: Box::new(CoreExpr::UnOp {
+                    op: CoreUnOp::ExpectFalse,
+                    from_ty: CoreType::I1,
+                    to_ty: CoreType::I1,
+                    arg: Box::new(CoreExpr::BinOp {
+                        op: CoreBinOp::Eq,
                         ty: CoreType::I64,
-                        rhs: Box::new(CoreExpr::AtomicLoad {
-                            ty: CoreType::I64,
-                            addr: Box::new(p_atom.clone()),
-                            order: CoreAtomicOrder::Acquire,
-                            loc: loc.clone(),
-                        }),
-                        body: Box::new(c_seq(
-                            vec![
-                                inner_drop,
-                                CoreExpr::CallC {
-                                    fn_name: "bedrock_free".to_string(),
-                                    args: vec![p_atom],
-                                    ret_type: CoreType::Void,
-                                    loc: loc.clone(),
-                                },
-                            ],
-                            loc.clone(),
-                        )),
+                        lhs: Box::new(var_atom(old_rc, CoreType::I64)),
+                        rhs: Box::new(int_atom(1, CoreType::I64)),
                         loc: loc.clone(),
                     }),
-                    else_br: Box::new(empty_begin(loc.clone())),
-                    tys: Vec::new(),
                     loc: loc.clone(),
                 }),
-                loc,
-            })
+                then_br: Box::new(CoreExpr::Let {
+                    name: acq_rc,
+                    ty: CoreType::I64,
+                    rhs: Box::new(CoreExpr::AtomicLoad {
+                        ty: CoreType::I64,
+                        addr: Box::new(p_atom.clone()),
+                        order: CoreAtomicOrder::Acquire,
+                        loc: loc.clone(),
+                    }),
+                    body: Box::new(c_seq(
+                        vec![
+                            inner_drop,
+                            CoreExpr::CallC {
+                                fn_name: "bedrock_free".to_string(),
+                                args: vec![p_atom],
+                                ret_type: CoreType::Void,
+                                loc: loc.clone(),
+                            },
+                        ],
+                        loc.clone(),
+                    )),
+                    loc: loc.clone(),
+                }),
+                else_br: Box::new(empty_begin(loc.clone())),
+                tys: Vec::new(),
+                loc: loc.clone(),
+            }),
+            loc,
         })
     }
 
     /// Synthesize/reuse a `CoreFn` destructor for `(Box elem)`:
     /// recursively drops `elem` (if resource) and calls `bedrock_free`.
     fn get_or_make_box_drop(&mut self, ty: &Type) -> Result<String, String> {
-        let Type::Box(elem) = ty else {
-            return Err(format!("bedrock [lower]: expected Box type, got {}", ty));
-        };
-        let elem = (**elem).clone();
+        match ty {
+            Type::Box(_) => Ok(self.helper(Helper::Drop(ty.clone()))),
+            _ => Err(format!("bedrock [lower]: expected Box type, got {}", ty)),
+        }
+    }
+
+    fn box_drop_body(&mut self, elem: &Type, p_atom: CoreExpr) -> Result<CoreExpr, String> {
         self.need_rt("bedrock_free");
-        self.get_or_make_synth_drop(ty, move |ctx, p_atom| {
-            let dloc = Loc::unknown();
-            let inner_drop = if ctx.layout().needs_drop(&elem) {
-                if elem.is_aggregate() {
-                    ctx.emit_drop_value(p_atom.clone(), &elem, dloc.clone(), None)?
-                } else {
-                    let iv = ctx.fresh_tmp("box_inner");
-                    let ecty = type_to_core_scalar(&elem)?;
-                    let eal = ctx.layout().type_align(&elem)?.max(1);
-                    let drop_iv = ctx.emit_drop_value(var_atom(&iv, ecty), &elem, dloc.clone(), None)?;
-                    CoreExpr::Let {
-                        name: iv,
-                        ty: ecty,
-                        rhs: Box::new(CoreExpr::Load {
-                            ty: ecty,
-                            addr: Box::new(p_atom.clone()),
-                            align: eal,
-                            loc: dloc.clone(),
-                        }),
-                        body: Box::new(drop_iv),
-                        loc: dloc.clone(),
-                    }
-                }
+        let dloc = Loc::unknown();
+        let inner_drop = if self.layout().needs_drop(elem) {
+            if elem.is_aggregate() {
+                self.emit_drop_value(p_atom.clone(), elem, dloc.clone(), None)?
             } else {
-                empty_begin(dloc.clone())
-            };
-            Ok(c_seq(
-                vec![
-                    inner_drop,
-                    CoreExpr::CallC {
-                        fn_name: "bedrock_free".to_string(),
-                        args: vec![p_atom],
-                        ret_type: CoreType::Void,
+                let iv = self.fresh_tmp("box_inner");
+                let ecty = type_to_core_scalar(elem)?;
+                let eal = self.layout().type_align(elem)?.max(1);
+                let drop_iv = self.emit_drop_value(var_atom(&iv, ecty), elem, dloc.clone(), None)?;
+                CoreExpr::Let {
+                    name: iv,
+                    ty: ecty,
+                    rhs: Box::new(CoreExpr::Load {
+                        ty: ecty,
+                        addr: Box::new(p_atom.clone()),
+                        align: eal,
                         loc: dloc.clone(),
-                    },
-                ],
-                dloc,
-            ))
-        })
+                    }),
+                    body: Box::new(drop_iv),
+                    loc: dloc.clone(),
+                }
+            }
+        } else {
+            empty_begin(dloc.clone())
+        };
+        Ok(c_seq(
+            vec![
+                inner_drop,
+                CoreExpr::CallC {
+                    fn_name: "bedrock_free".to_string(),
+                    args: vec![p_atom],
+                    ret_type: CoreType::Void,
+                    loc: dloc.clone(),
+                },
+            ],
+            dloc,
+        ))
     }
 
     /// Emit Core IR drop code for a value at `val_expr` (`Ptr` if aggregate or `Box`/`Shared`).
@@ -4000,7 +3170,7 @@ impl<'a> LowerCtx<'a> {
                 // Run custom `#:drop` first, then drop resource fields in reverse order.
                 let body_ce = match dfn_name {
                     Some(dn) if field_drops.is_empty() => {
-                        let rts = self.fn_abi_map[&dn].ret_types.clone();
+                        let rts = self.known_abi(&dn, &loc)?.ret_types.clone();
                         if self_receiver.is_some() {
                             CoreExpr::Call {
                                 fn_name: dn,
@@ -4020,7 +3190,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                     Some(dn) => {
-                        let rts = self.fn_abi_map[&dn].ret_types.clone();
+                        let rts = self.known_abi(&dn, &loc)?.ret_types.clone();
                         let custom_ce = CoreExpr::Call {
                             fn_name: dn,
                             args: vec![var_atom(&sp_var, CoreType::Ptr)],
@@ -4297,7 +3467,7 @@ impl<'a> LowerCtx<'a> {
         body: CoreExpr,
         loc: Loc,
     ) -> CoreExpr {
-        let max_bytes: u128 = (1u128 << (8 * self.ptr_size - 1)) - 1;
+        let max_bytes: u128 = (1u128 << (8 * self.program.ptr_size - 1)) - 1;
         let max_cnt: i128 = (max_bytes / (stride.max(1) as u128)) as i128;
         let cnt_v = self.fresh_tmp("alloc_cnt");
         let cnt_a = var_atom(&cnt_v, CoreType::I64);
@@ -5080,7 +4250,7 @@ impl<'a> LowerCtx<'a> {
                 let ct = int_core_ty_or_i64(*w);
                 let vct = vi.core_ty;
                 let raw = if vi.in_slot {
-                    let al = vct.byte_size(self.ptr_size).ok()?.max(1);
+                    let al = vct.byte_size(self.program.ptr_size).ok()?.max(1);
                     CoreExpr::Load {
                         ty: vct,
                         addr: Box::new(var_atom(&vi.core_name, CoreType::Ptr)),
@@ -7395,7 +6565,7 @@ impl<'a> LowerCtx<'a> {
         let (hname, cabi) = self.actor_handler_abi(aref, msg, &loc)?;
         let mparams = cabi.k_params[1..].to_vec();
         let (offs, env_sz, env_al) = self.msg_env_layout(&mparams)?;
-        let dname = self.get_or_make_deliver(&hname, &cabi, &loc)?;
+        let dname = self.helper(Helper::Deliver { handler: hname.clone(), loc: loc.clone() });
         let env_on_stack = timeout.is_none();
         if !env_on_stack {
             self.need_rt("bedrock_actor_msg_new");
@@ -7408,7 +6578,7 @@ impl<'a> LowerCtx<'a> {
             let sz = self.layout().type_size(&rty)?.max(1);
             let al = self.layout().type_align(&rty)?.max(1);
             let rd = if timeout.is_some() && self.layout().needs_drop(&rty) {
-                CoreExpr::Atom(CoreAtom::FnPtr(self.get_or_make_reply_drop(&rty)?))
+                CoreExpr::Atom(CoreAtom::FnPtr(self.get_or_make_reply_drop(&rty)))
             } else {
                 CoreExpr::Atom(CoreAtom::Null)
             };
@@ -7771,7 +6941,7 @@ impl<'a> LowerCtx<'a> {
                     let rhs = CoreExpr::Load {
                         ty: CoreType::Ptr,
                         addr: Box::new(var_atom(&vi.core_name, CoreType::Ptr)),
-                        align: self.ptr_size,
+                        align: self.program.ptr_size,
                         loc: target.loc.clone(),
                     };
                     let body = k(self, var_atom(&tmp, CoreType::Ptr), state, Vec::new())?;
@@ -7798,7 +6968,7 @@ impl<'a> LowerCtx<'a> {
                         let rhs = CoreExpr::Load {
                             ty: CoreType::Ptr,
                             addr: Box::new(faddr),
-                            align: ctx.ptr_size,
+                            align: ctx.program.ptr_size,
                             loc: loc.clone(),
                         };
                         let body = k(ctx, var_atom(&tmp, CoreType::Ptr), st1, temps)?;
@@ -7826,7 +6996,7 @@ impl<'a> LowerCtx<'a> {
                         let rhs = CoreExpr::Load {
                             ty: CoreType::Ptr,
                             addr: Box::new(faddr),
-                            align: ctx.ptr_size,
+                            align: ctx.program.ptr_size,
                             loc: loc.clone(),
                         };
                         let body = k(ctx, var_atom(&tmp, CoreType::Ptr), st1, temps)?;
@@ -7857,7 +7027,7 @@ impl<'a> LowerCtx<'a> {
                             let rhs = CoreExpr::Load {
                                 ty: CoreType::Ptr,
                                 addr: Box::new(v),
-                                align: ctx.ptr_size,
+                                align: ctx.program.ptr_size,
                                 loc: loc.clone(),
                             };
                             let body = k(ctx, var_atom(&tmp, CoreType::Ptr), st1, Vec::new())?;
@@ -10142,8 +9312,7 @@ impl<'a> LowerCtx<'a> {
                 });
                 let scope_safe = res_cty != CoreType::Ptr
                     && !enclosing_ptr_loop
-                    && !expr_contains_unsafe(body)
-                    && !expr_calls_may_unsafe(body, &self.import_c_map, &self.fn_may_unsafe);
+                    && !self.may_run_unsafe(body);
                 let all_inits_cannot_abort =
                     bindings.iter().all(|b| self.expr_cannot_abort(&b.init));
                 let mut direct_flags = Vec::with_capacity(bindings.len());
@@ -10154,8 +9323,7 @@ impl<'a> LowerCtx<'a> {
                         && (seq || bindings.len() <= 1 || all_inits_cannot_abort)
                         && actual_ty.is_aggregate()
                         && self.expr_cannot_abort(&b.init)
-                        && !expr_contains_unsafe(&b.init)
-                        && !expr_calls_may_unsafe(&b.init, &self.import_c_map, &self.fn_may_unsafe)
+                        && !self.may_run_unsafe(&b.init)
                         && self.expr_accepts_return_slot(&b.init);
                     direct_flags.push(is_direct);
                     let is_epoch_borrow = is_epoch_load_expr(&b.init);
@@ -10471,7 +9639,7 @@ impl<'a> LowerCtx<'a> {
             }
             ExprKind::Call { callee, args, .. } => {
                 let cname = callee_name(callee).to_string();
-                if let Some(&im) = self.import_c_map.get(&cname) {
+                if let Some(&im) = self.program.import_c_map.get(&cname) {
                     let is_never = matches!(im.ret_ty, Type::Never);
                     let c_ret_ty = if matches!(im.ret_ty, Type::Unit | Type::Never) {
                         CoreType::Void
@@ -10532,12 +9700,12 @@ impl<'a> LowerCtx<'a> {
                             }
                         }),
                     )
-                } else if let Some(cabi) = self.fn_abi_map.get(&cname).cloned() {
+                } else if let Some(cabi) = self.abi(&cname).cloned() {
                     let has_reg_ret = cabi.reg_ret.is_some();
                     let agg_ret_slot = cabi.sret || has_reg_ret;
                     let use_rslot = return_slot.is_some() && agg_ret_slot && cabi.tag_ty.is_none();
                     let need_sret_alloc = agg_ret_slot && !use_rslot;
-                    let scope_arg_copies = self.fn_safe_for_scoped_args(&cname)
+                    let scope_arg_copies = !self.may_be_unsafe(&cname)
                         && cabi.k_params.iter().enumerate().zip(args.iter()).any(|((pi, p), a)| {
                             p.mode == Mode::Owned
                                 && p.ty.is_aggregate()
@@ -10592,7 +9760,7 @@ impl<'a> LowerCtx<'a> {
                     let cname_cl = cname.clone();
                     let loc_cl = loc.clone();
                     let body_ce = self.lower_call_args_k(
-                        cabi.k_params.clone(),
+                        cabi.k_params.to_vec(),
                         args,
                         env,
                         state,
@@ -11021,7 +10189,7 @@ impl<'a> LowerCtx<'a> {
             }
             ExprKind::TailCall { callee, args, .. } => {
                 let cname = callee.name.clone();
-                let cabi = self.fn_abi_map.get(cname.as_str()).cloned().ok_or_else(|| {
+                let cabi = self.abi(&cname).cloned().ok_or_else(|| {
                     format!(
                         "bedrock [lower]: {}: unknown tail-call target `{}` in `{}`",
                         loc, cname, self.cur_fn_name
@@ -11033,9 +10201,27 @@ impl<'a> LowerCtx<'a> {
                         loc, cname
                     )
                 })?;
+                if cabi.tag_ty.is_some() || caller_abi.tag_ty.is_some() {
+                    if !state.handlers.is_empty() && cabi.tag_ty.is_some() {
+                        return Err(format!(
+                            "bedrock [lower]: {}: `tail-call` to `{}` cannot raise abort effects inside a `handle` block",
+                            loc, cname
+                        ));
+                    }
+                    if caller_abi.aborts != cabi.aborts
+                        || caller_abi.apayload != cabi.apayload
+                        || caller_abi.ret_types != cabi.ret_types
+                        || caller_abi.sret != cabi.sret
+                    {
+                        return Err(format!(
+                            "bedrock [lower]: {}: `tail-call` from `{}` to `{}` has incompatible abort/return ABI for guaranteed tail call",
+                            loc, self.cur_fn_name, cname
+                        ));
+                    }
+                }
                 let loc_cl = loc.clone();
                 self.lower_call_args_k(
-                    cabi.k_params.clone(),
+                    cabi.k_params.to_vec(),
                     args,
                     env,
                     state,
@@ -11073,6 +10259,9 @@ impl<'a> LowerCtx<'a> {
                         if cabi.sret {
                             cargs.push(var_atom("__sret", CoreType::Ptr));
                         }
+                        if cabi.apayload {
+                            cargs.push(var_atom("__apayload", CoreType::Ptr));
+                        }
                         if !btemps.is_empty() {
                             pre.push(ctx.run_cleanups(&btemps, &st1.live_vars, loc_cl.clone())?);
                         }
@@ -11094,7 +10283,7 @@ impl<'a> LowerCtx<'a> {
                 tail,
             } => {
                 let dt_name = table.name.clone();
-                let dt = *self.dispatch_table_map.get(dt_name.as_str()).ok_or_else(|| {
+                let dt = *self.program.dispatch_table_map.get(dt_name.as_str()).ok_or_else(|| {
                     format!(
                         "bedrock [lower]: {}: unknown dispatch table `{}` in `{}`",
                         loc, dt_name, self.cur_fn_name
@@ -11102,7 +10291,7 @@ impl<'a> LowerCtx<'a> {
                 })?;
                 let dt_len = dt.entries.len();
                 let entry0 = dt.entries[0].clone();
-                let cabi = self.fn_abi_map.get(&entry0).cloned().ok_or_else(|| {
+                let cabi = self.abi(&entry0).cloned().ok_or_else(|| {
                     format!(
                         "bedrock [lower]: {}: missing ABI for dispatch table `{}` entry `{}`",
                         loc, dt_name, entry0
@@ -11139,7 +10328,7 @@ impl<'a> LowerCtx<'a> {
                         };
                         let idx_var = ctx.fresh_tmp("didx");
                         let idx_atom = var_atom(&idx_var, CoreType::I64);
-                        let bounds_check = if ctx.checked || ctx.is_trapped_loc(&loc_cl) {
+                        let bounds_check = if ctx.program.checked || ctx.is_trapped_loc(&loc_cl) {
                             Some(CoreExpr::If {
                                 cond: Box::new(CoreExpr::UnOp {
                                     op: CoreUnOp::ExpectFalse,
@@ -11177,7 +10366,7 @@ impl<'a> LowerCtx<'a> {
                             let dt_name2 = dt_name.clone();
                             let idx_atom2 = idx_atom.clone();
                             ctx.lower_call_args_k(
-                                cabi.k_params.clone(),
+                                cabi.k_params.to_vec(),
                                 args_slice,
                                 &env_cl,
                                 st0,
@@ -11256,7 +10445,7 @@ impl<'a> LowerCtx<'a> {
                             let idx_atom2 = idx_atom.clone();
                             let cabi_cl = cabi.clone();
                             let body_ce = ctx.lower_call_args_k(
-                                cabi.k_params.clone(),
+                                cabi.k_params.to_vec(),
                                 args_slice,
                                 &env_cl,
                                 st0,
@@ -13062,7 +12251,7 @@ impl<'a> LowerCtx<'a> {
                                             CoreExpr::Load {
                                                 ty: CoreType::Ptr,
                                                 addr: Box::new(faddr),
-                                                align: ctx.ptr_size.max(1),
+                                                align: ctx.program.ptr_size.max(1),
                                                 loc: arm.loc.clone(),
                                             },
                                             arm.loc.clone(),
@@ -13349,7 +12538,7 @@ impl<'a> LowerCtx<'a> {
                                     wildcard_ce.is_none() && explicit_cases.len() == nvariants;
                                 let default_ce = if let Some(wc) = wildcard_ce {
                                     wc
-                                } else if exhaustive && !ctx.checked {
+                                } else if exhaustive && !ctx.program.checked {
                                     CoreExpr::Unreachable { loc: loc.clone() }
                                 } else {
                                     CoreExpr::Trap {
@@ -14201,7 +13390,7 @@ impl<'a> LowerCtx<'a> {
                         )
                     }
                     ViewExpr::StaticRef(gref) => {
-                        let decl = self.resolve_global(gref)?;
+                        let (_, decl) = self.resolve_global(gref)?;
                         let gty = decl.ty.clone();
                         let (scope, cname, bytes, al) = self.global_storage_spec(gref)?;
                         let vn = names[0].clone();
@@ -16362,7 +15551,7 @@ impl<'a> LowerCtx<'a> {
                 let (hname, cabi) = self.actor_handler_abi(aref, msg, &loc)?;
                 let mparams = cabi.k_params[1..].to_vec();
                 let (offs, env_sz, env_al) = self.msg_env_layout(&mparams)?;
-                let dname = self.get_or_make_deliver(&hname, &cabi, &loc)?;
+                let dname = self.helper(Helper::Deliver { handler: hname.clone(), loc: loc.clone() });
                 self.need_rt("bedrock_actor_msg_new");
                 self.need_rt("bedrock_actor_post");
                 let outer_cls = state.cleanups.clone();
@@ -17552,10 +16741,10 @@ impl<'a> LowerCtx<'a> {
                     ExprKind::Int(id) if (0..64).contains(&id) => m | (1u64 << (id as u32)),
                     _ => m,
                 });
-                if let Some(st_mask) = self.static_cpu_features {
+                if let Some(st_mask) = self.program.static_cpu_features {
                     let yes = (st_mask & mask) == mask;
                     k(self, int_atom(if yes { 1 } else { 0 }, CoreType::I1), state)
-                } else if (self.possible_cpu_features & mask) != mask {
+                } else if (self.program.possible_cpu_features & mask) != mask {
                     k(self, int_atom(0, CoreType::I1), state)
                 } else {
                     self.need_rt("bedrock_cpu_features");
@@ -19544,7 +18733,7 @@ impl<'a> LowerCtx<'a> {
             "load-le" | "load-be" => {
                 let scalar_ty = type_arg.unwrap_or(ty);
                 let cty = type_to_core_scalar(scalar_ty)?;
-                let nbytes = cty.byte_size(self.ptr_size)?;
+                let nbytes = cty.byte_size(self.program.ptr_size)?;
                 let is_be = op == "load-be";
                 let idx_signed = matches!(args[1].ty, Some(Type::Int(_, true)));
                 let env_cl = env.clone();
@@ -19596,7 +18785,7 @@ impl<'a> LowerCtx<'a> {
             "store-le!" | "store-be!" => {
                 let scalar_ty = type_arg.unwrap_or_else(|| args[2].ty_ref());
                 let cty = type_to_core_scalar(scalar_ty)?;
-                let nbytes = cty.byte_size(self.ptr_size)?;
+                let nbytes = cty.byte_size(self.program.ptr_size)?;
                 let is_be = op == "store-be!";
                 let idx_signed = matches!(args[1].ty, Some(Type::Int(_, true)));
                 let env_cl = env.clone();
@@ -21861,7 +21050,7 @@ impl<'a> LowerCtx<'a> {
                 let esz = self.layout().type_size(&elem_ty)?.max(1);
                 let eal = self.layout().type_align(&elem_ty)?.max(1);
                 let stride = align_up(esz, eal);
-                let max_bytes: u128 = (1u128 << (8 * self.ptr_size - 1)) - 1;
+                let max_bytes: u128 = (1u128 << (8 * self.program.ptr_size - 1)) - 1;
                 let max_cnt: i128 = (max_bytes / (stride as u128)) as i128;
                 let init_e = args.get(2);
                 let static_zero = match init_e {
@@ -22112,7 +21301,7 @@ impl<'a> LowerCtx<'a> {
             ),
 
             "atomic-ptr-new" => {
-                let psz = self.ptr_size;
+                let psz = self.program.ptr_size;
                 self.lower_k(
                     &args[0],
                     env,
@@ -22544,7 +21733,7 @@ impl<'a> LowerCtx<'a> {
     fn safe_param_align(&self, pty: &Type) -> Result<Option<usize>, String> {
         let al = self.layout().type_align(pty)?;
         let canon = canonicalize_ty(pty, &self.spec.structs, &self.spec.unions);
-        if al > 1 && !self.packed_inner_types.contains(&canon) {
+        if al > 1 && !self.program.packed_inner_types.contains(&canon) {
             Ok(Some(al))
         } else {
             Ok(None)
@@ -22564,7 +21753,7 @@ impl<'a> LowerCtx<'a> {
             target_features: sf.attrs.target.clone(),
             ..CoreFnAttrs::default()
         };
-        let internal = !sf.is_export && !self.cfn_addr_taken.contains(&sf.name);
+        let internal = !sf.is_export && !self.program.fns.is_address_taken(Name::new(&sf.name));
         if !internal {
             if !abi.sret && abi.ret_types.len() == 1 {
                 attrs.c_ret_ext = c_type_ext_attr(&abi.ret_type);
@@ -22580,7 +21769,8 @@ impl<'a> LowerCtx<'a> {
         }
         let sret = abi.sret;
         let apay = abi.apayload;
-        let ref_may_mut = self.ref_may_mutate_fns.contains(&sf.name);
+        let ref_may_mut =
+            self.program.fns.find(&sf.name).is_some_and(|(_, _, reach)| reach.may_write_refs);
         let has_mut_cap = sf
             .params
             .iter()
@@ -22654,34 +21844,19 @@ impl<'a> LowerCtx<'a> {
         sf: &'a SpecFn,
         freeze_memo: &mut HashMap<Type, bool>,
     ) -> Result<CoreFn, String> {
-        let abi = self
-            .fn_abi_map
-            .get(&sf.name)
-            .cloned()
-            .ok_or_else(|| format!("bedrock [lower]: missing ABI for fn `{}`", sf.name))?;
-        let addr_taken = find_addr_taken_vars(
+        let abi = self.known_abi(&sf.name, &sf.loc)?.clone();
+        let params = sf.params.iter().map(|p| p.name.as_str());
+        let c_params = abi.c_params.iter().map(|(name, _)| name.as_str());
+        self.start_fn(&sf.name, params.chain(c_params).chain(["__sret", "__apayload"]));
+        self.cur_addr_taken = find_addr_taken_vars(
             &sf.body,
-            &self.fn_abi_map,
-            &self.import_c_map,
-            &self.dispatch_table_map,
+            &|name| self.abi(name),
+            &self.program.import_c_map,
+            &self.program.dispatch_table_map,
         );
-
-        self.cur_fn_name = sf.name.clone();
         self.cur_abi = Some(abi.clone());
-        self.cur_addr_taken = addr_taken;
-        self.tmp_counter = 0;
-        self.reserved_names = sf.params.iter().map(|p| p.name.clone()).collect();
-        for (cn, _) in &abi.c_params {
-            self.reserved_names.insert(cn.clone());
-        }
-        self.reserved_names.insert("__sret".to_string());
-        self.reserved_names.insert("__apayload".to_string());
-        self.next_local_tag = -1;
-        self.handler_edges.clear();
-        self.var_meta_by_core.clear();
-        self.view_join_carry_abort.clear();
 
-        let mut init_env: VarEnv = HashMap::new();
+        let mut init_env = VarEnv::new();
         let mut init_live: BTreeSet<String> = BTreeSet::new();
         let mut init_cleanups: Vec<Cleanup<'a>> = Vec::new();
         let mut entry_wraps: Vec<EntryWrap> = Vec::new();
@@ -22908,7 +22083,7 @@ impl<'a> LowerCtx<'a> {
         // Seed lexical facts & entry `Assume`s from `sf.requires` and struct `#:invariant`s
         // on non-exported, unchecked functions.
         let mut init_facts = LFacts::empty();
-        let entry_assumes = if !sf.is_export && !self.checked && !sf.requires.is_empty() {
+        let entry_assumes = if !sf.is_export && !self.program.checked && !sf.requires.is_empty() {
             let mut flat = Vec::new();
             for req in &sf.requires {
                 init_facts = Self::extract_ip_facts(req, &init_env, &init_facts, true);
@@ -22923,7 +22098,7 @@ impl<'a> LowerCtx<'a> {
         // on entry (ownership + obligations flush dirty places before any call).
         let mut struct_inv_loads: Vec<(String, CoreType, CoreExpr)> = Vec::new();
         let mut struct_inv_assumes: Vec<CoreExpr> = Vec::new();
-        if !sf.is_export && !self.checked {
+        if !sf.is_export && !self.program.checked {
             for p in &sf.params {
                 let Type::Struct(ref sref, ref _targs) = p.ty else {
                     continue;
@@ -22950,7 +22125,7 @@ impl<'a> LowerCtx<'a> {
                 let mut inv_paths: BTreeSet<Vec<String>> = BTreeSet::new();
                 collect_ip_field_paths_into(&inv, &mut inv_paths);
 
-                let mut field_env: VarEnv = HashMap::new();
+                let mut field_env = VarEnv::new();
                 let mut field_load_info: HashMap<Vec<String>, (String, CoreType, usize, usize)> =
                     HashMap::new();
                 for fpath in &inv_paths {
@@ -23192,555 +22367,9 @@ impl<'a> LowerCtx<'a> {
             export: sf.is_export,
             params: abi.c_params,
             ret_types: abi.ret_types,
-            body: final_body,
+            body: final_body.into(),
             loc: sf.loc.clone(),
             attrs,
         })
     }
-}
-
-pub fn lower_to_core_ir(
-    spec: &SpecProg,
-    tgt: &BuildTarget,
-    opts: &LowerOptions,
-) -> Result<CoreProg, String> {
-    let ptr_size = tgt.pointer_size;
-    let layout_cache = LayoutCache::default();
-    let layout = LayoutEnv {
-        structs: (&spec.structs).into(),
-        unions: (&spec.unions).into(),
-        ptr_size,
-        cache: Some(&layout_cache),
-    };
-
-    // Build trapped obligation location sets (--unknown=trap)
-    let mut trapped_loc_set: HashSet<LocKey> = HashSet::new();
-    let mut uncheckable_trapped_loc_set: HashSet<LocKey> = HashSet::new();
-    for o in &opts.trapped_obls {
-        if let Some(k) = loc_key(&o.loc) {
-            trapped_loc_set.insert(k.clone());
-            let r = o.reason.as_str();
-            if r.starts_with("precondition")
-                || r.starts_with("postcondition")
-                || r.starts_with("loop invariant")
-                || r.starts_with("loop termination measure")
-                || r.starts_with("struct invariant")
-                || r.starts_with("slice length agreement")
-            {
-                uncheckable_trapped_loc_set.insert(k);
-            }
-        }
-    }
-
-    // Map C imports by both c_name and Bedrock name
-    let mut import_c_map: HashMap<String, &DImportC> = HashMap::new();
-    for im in &spec.imports_c {
-        import_c_map.insert(im.c_name.clone(), im);
-        import_c_map.insert(im.name.clone(), im);
-    }
-
-    // Deterministic content-addressed 31-bit positive abort tag IDs
-    let mut raw_aborts: Vec<KRef> = Vec::new();
-    for (eref, ed) in &spec.effects {
-        if ed.kind == EffectKind::Abort {
-            raw_aborts.push(eref.clone());
-        }
-    }
-    for f in &spec.fns {
-        for ab in &f.abort_effects {
-            raw_aborts.push(canonical_effect_ref_in(ab, &spec.effects));
-        }
-        let mut body_aborts = Vec::new();
-        collect_all_aborts_in_expr(&f.body, &mut body_aborts);
-        for ab in body_aborts {
-            raw_aborts.push(canonical_effect_ref_in(&ab, &spec.effects));
-        }
-    }
-    raw_aborts.sort_by_key(ref_sort_key);
-    raw_aborts.dedup();
-
-    let mut abort_id_map: HashMap<KRef, i32> = HashMap::new();
-    let mut used_ids: HashSet<i32> = HashSet::new();
-    for aref in &raw_aborts {
-        let key = format!(
-            "bedrock-abort-id/v1:{}:{}",
-            aref.mod_path.as_deref().unwrap_or(""),
-            aref.name
-        );
-        let hex = sha256_hex(key.as_bytes());
-        let raw = u32::from_str_radix(&hex[..8], 16).unwrap_or(1) & 0x7FFF_FFFF;
-        let mut cand = if raw == 0 { 1i32 } else { raw as i32 };
-        while used_ids.contains(&cand) {
-            cand = (cand % 0x7FFF_FFFE) + 1;
-        }
-        used_ids.insert(cand);
-        abort_id_map.insert(aref.clone(), cand);
-    }
-
-    // Compute abort payload layouts and function ABIs
-    let mut abort_layout_cache: HashMap<KRef, AbortLayout> = HashMap::new();
-    for aref in &raw_aborts {
-        let al = compute_abort_layout_in(aref, &spec.effects, &layout)?;
-        abort_layout_cache.insert(aref.clone(), al);
-    }
-
-    let mut fn_abi_map: HashMap<String, FnAbi> = HashMap::new();
-    for f in &spec.fns {
-        let aborts: Vec<KRef> = f
-            .abort_effects
-            .iter()
-            .map(|ab| canonical_effect_ref_in(ab, &spec.effects))
-            .collect();
-        let tag_ty = match aborts.len() {
-            0 => None,
-            1 => Some(CoreType::I1),
-            _ => Some(CoreType::I32),
-        };
-        let mut ap_sz = 0usize;
-        let mut ap_al = 1usize;
-        for ab in &aborts {
-            let al = if let Some(cached) = abort_layout_cache.get(ab) {
-                cached.clone()
-            } else {
-                let computed = compute_abort_layout_in(ab, &spec.effects, &layout)?;
-                abort_layout_cache.insert(ab.clone(), computed.clone());
-                computed
-            };
-            ap_sz = ap_sz.max(al.size);
-            ap_al = ap_al.max(al.align);
-        }
-        let apayload = ap_sz > 0;
-        let allow_reg_abi = !f.is_export && !f.name.contains("__on__");
-        let max_ret_reg_bytes = if tag_ty.is_some() {
-            16
-        } else if tgt.is_arm64() {
-            32
-        } else {
-            16
-        };
-        let reg_ret = if allow_reg_abi && f.ret_ty.is_aggregate() {
-            small_agg_reg_chunks(&layout, &f.ret_ty, max_ret_reg_bytes)?
-        } else {
-            None
-        };
-        let sret = f.ret_ty.is_aggregate() && reg_ret.is_none();
-        let mut c_params: Vec<(String, CoreType)> = Vec::with_capacity(f.params.len() * 2 + 2);
-        let mut param_c_ranges: Vec<(usize, usize)> = Vec::with_capacity(f.params.len());
-        let mut param_reg_chunks: Vec<Option<Vec<(usize, CoreType, usize)>>> =
-            Vec::with_capacity(f.params.len());
-        let mut used_pnames: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
-        used_pnames.insert("__sret".to_string());
-        used_pnames.insert("__apayload".to_string());
-        let mut seen_cparams: HashSet<String> = HashSet::new();
-        for (i, p) in f.params.iter().enumerate() {
-            let cpn = if p.name == "__sret"
-                || p.name == "__apayload"
-                || seen_cparams.contains(&p.name)
-            {
-                let mut k = i;
-                loop {
-                    let cand = format!("__arg{}_{}", k, p.name);
-                    if !used_pnames.contains(&cand) && !seen_cparams.contains(&cand) {
-                        used_pnames.insert(cand.clone());
-                        break cand;
-                    }
-                    k += 1;
-                }
-            } else {
-                p.name.clone()
-            };
-            seen_cparams.insert(cpn.clone());
-            let start = c_params.len();
-            let pchunks = if allow_reg_abi
-                && p.mode == Mode::Owned
-                && p.ty.is_aggregate()
-                && !layout.is_resource(&p.ty)
-            {
-                small_agg_reg_chunks(&layout, &p.ty, 16)?
-            } else {
-                None
-            };
-            if let Some(ref chunks) = pchunks {
-                for (ci, &(_, cty, _)) in chunks.iter().enumerate() {
-                    let mut cn = format!("{}__w{}", cpn, ci);
-                    let mut k = 0usize;
-                    while seen_cparams.contains(&cn) || used_pnames.contains(&cn) {
-                        cn = format!("{}__w{}_{}", cpn, ci, k);
-                        k += 1;
-                    }
-                    seen_cparams.insert(cn.clone());
-                    used_pnames.insert(cn.clone());
-                    c_params.push((cn, cty));
-                }
-                param_c_ranges.push((start, chunks.len()));
-                param_reg_chunks.push(pchunks);
-            } else {
-                c_params.push((cpn, param_to_core_type(p.mode, &p.ty)?));
-                param_c_ranges.push((start, 1));
-                param_reg_chunks.push(None);
-            }
-        }
-        if sret {
-            c_params.push(("__sret".to_string(), CoreType::Ptr));
-        }
-        if apayload {
-            c_params.push(("__apayload".to_string(), CoreType::Ptr));
-        }
-        let mut ret_types: Vec<CoreType> = Vec::new();
-        if let Some(tt) = tag_ty {
-            ret_types.push(tt);
-        }
-        if let Some(ref chunks) = reg_ret {
-            for &(_, cty, _) in chunks {
-                ret_types.push(cty);
-            }
-        } else if !sret && !matches!(f.ret_ty, Type::Unit | Type::Never) {
-            ret_types.push(type_to_core_scalar(&f.ret_ty)?);
-        }
-        fn_abi_map.insert(
-            f.name.clone(),
-            FnAbi {
-                name: f.name.clone(),
-                is_export: f.is_export,
-                k_params: f.params.clone(),
-                c_params,
-                param_c_ranges,
-                param_reg_chunks,
-                ret_type: f.ret_ty.clone(),
-                sret,
-                reg_ret,
-                aborts,
-                tag_ty,
-                ret_types,
-                apayload,
-                apayload_size: ap_sz,
-                apayload_align: ap_al,
-            },
-        );
-    }
-
-    // Transitive unsafe/FFI analysis over specialized functions
-    let mut fn_callees_map: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut fn_may_unsafe: HashSet<String> = HashSet::new();
-    for f in &spec.fns {
-        let (callees, hits_extern) = scan_expr_calls(&f.body, &import_c_map);
-        fn_callees_map.insert(f.name.clone(), callees);
-        if hits_extern || expr_contains_unsafe(&f.body) {
-            fn_may_unsafe.insert(f.name.clone());
-        }
-    }
-    for dt in &spec.dispatch_tables {
-        fn_callees_map.insert(
-            format!("__dt::{}", dt.name),
-            dt.entries.iter().cloned().collect(),
-        );
-    }
-    loop {
-        let mut changed = false;
-        for (fn_nm, callees) in &fn_callees_map {
-            if !fn_may_unsafe.contains(fn_nm)
-                && callees.iter().any(|c| fn_may_unsafe.contains(c))
-            {
-                fn_may_unsafe.insert(fn_nm.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let packed_inner_types = compute_packed_inner_types(spec, &layout);
-    let ref_may_mutate_fns = compute_ref_may_mutate_fns(&spec.fns, &spec.dispatch_tables);
-    let dispatch_table_map: HashMap<String, &SpecDispatchTable> = spec
-        .dispatch_tables
-        .iter()
-        .map(|dt| (dt.name.clone(), dt))
-        .collect();
-
-    let mut cfn_addr_taken: HashSet<String> = HashSet::new();
-    fn collect_cfn_refs(e: &Expr, out: &mut HashSet<String>) {
-        match &e.kind {
-            ExprKind::CfnRef { callee } => {
-                out.insert(callee.name.to_string());
-            }
-            ExprKind::Let { bindings, body, .. } | ExprKind::Loop { bindings, body, .. } => {
-                for b in bindings {
-                    collect_cfn_refs(&b.init, out);
-                }
-                collect_cfn_refs(body, out);
-            }
-            ExprKind::If { cond, then_br, else_br } => {
-                collect_cfn_refs(cond, out);
-                collect_cfn_refs(then_br, out);
-                collect_cfn_refs(else_br, out);
-            }
-            ExprKind::Begin(es)
-            | ExprKind::ArrayMake(es)
-            | ExprKind::Prim { args: es, .. }
-            | ExprKind::Call { args: es, .. }
-            | ExprKind::TailCall { args: es, .. }
-            | ExprKind::Recur { args: es, .. }
-            | ExprKind::Perform { args: es, .. }
-            | ExprKind::StructMake { field_exprs: es, .. }
-            | ExprKind::UnionMake { field_exprs: es, .. }
-            | ExprKind::ViewYield { args: es, .. }
-            | ExprKind::ActorSpawn { inits: es, .. } => {
-                for x in es {
-                    collect_cfn_refs(x, out);
-                }
-            }
-            ExprKind::Return(inner)
-            | ExprKind::Break { expr: inner, .. }
-            | ExprKind::Unsafe(inner)
-            | ExprKind::WithArena { body: inner, .. }
-            | ExprKind::WithEpoch(inner)
-            | ExprKind::Field { target: inner, .. }
-            | ExprKind::ArrayRepeat { val: inner, .. }
-            | ExprKind::Lambda { body: inner, .. }
-            | ExprKind::TlsSet { val: inner, .. } => collect_cfn_refs(inner, out),
-            ExprKind::SetField { target, val, .. }
-            | ExprKind::ArrayRef { target, index: val }
-            | ExprKind::SliceRef { target, index: val }
-            | ExprKind::ForIndex { bound: target, body: val, .. }
-            | ExprKind::Defer { cleanup: target, body: val }
-            | ExprKind::DestructStruct { target, body: val, .. } => {
-                collect_cfn_refs(target, out);
-                collect_cfn_refs(val, out);
-            }
-            ExprKind::ArraySet { target, index, val }
-            | ExprKind::SliceSet { target, index, val } => {
-                collect_cfn_refs(target, out);
-                collect_cfn_refs(index, out);
-                collect_cfn_refs(val, out);
-            }
-            ExprKind::Match { target, arms, .. } => {
-                collect_cfn_refs(target, out);
-                for a in arms {
-                    collect_cfn_refs(&a.body, out);
-                }
-            }
-            ExprKind::Switch { target, arms, default } => {
-                collect_cfn_refs(target, out);
-                for a in arms {
-                    collect_cfn_refs(&a.body, out);
-                }
-                collect_cfn_refs(default, out);
-            }
-            ExprKind::Dispatch { index, args, .. } => {
-                collect_cfn_refs(index, out);
-                for a in args {
-                    collect_cfn_refs(a, out);
-                }
-            }
-            ExprKind::LetView { view, body, .. } => {
-                match view {
-                    ViewExpr::Field(t, _)
-                    | ViewExpr::ArraySlice(t)
-                    | ViewExpr::BoxDeref(t)
-                    | ViewExpr::SharedDeref(t)
-                    | ViewExpr::InDeref(t)
-                    | ViewExpr::MaybeUninitDeref(t)
-                    | ViewExpr::Alias(t) => collect_cfn_refs(t, out),
-                    ViewExpr::SliceAt(t, i) | ViewExpr::SplitAt(t, i) => {
-                        collect_cfn_refs(t, out);
-                        collect_cfn_refs(i, out);
-                    }
-                    ViewExpr::SubSlice(t, s, l) => {
-                        collect_cfn_refs(t, out);
-                        collect_cfn_refs(s, out);
-                        collect_cfn_refs(l, out);
-                    }
-                    ViewExpr::StaticRef(_) | ViewExpr::SliceLit(_) => {}
-                }
-                collect_cfn_refs(body, out);
-            }
-            ExprKind::LetViewCall { args, body, .. } => {
-                for a in args {
-                    collect_cfn_refs(a, out);
-                }
-                collect_cfn_refs(body, out);
-            }
-            ExprKind::ViewJoin { view_body, cont_body, .. } => {
-                collect_cfn_refs(view_body, out);
-                collect_cfn_refs(cont_body, out);
-            }
-            ExprKind::Handle { body, clauses } => {
-                collect_cfn_refs(body, out);
-                for cl in clauses {
-                    collect_cfn_refs(&cl.body, out);
-                }
-            }
-            ExprKind::ActorSend { actor, args, .. } | ExprKind::ActorAsk { actor, args, .. } => {
-                collect_cfn_refs(actor, out);
-                for a in args {
-                    collect_cfn_refs(a, out);
-                }
-            }
-            ExprKind::ActorAskOr { actor, args, timeout, fallback, .. } => {
-                collect_cfn_refs(actor, out);
-                for a in args {
-                    collect_cfn_refs(a, out);
-                }
-                if let Some(t) = timeout {
-                    collect_cfn_refs(t, out);
-                }
-                collect_cfn_refs(fallback, out);
-            }
-            ExprKind::Var { .. }
-            | ExprKind::Int(_)
-            | ExprKind::Float(_)
-            | ExprKind::Bool(_)
-            | ExprKind::Unit
-            | ExprKind::Assert(_)
-            | ExprKind::SizeOf(_)
-            | ExprKind::StructMakeNamed { .. }
-            | ExprKind::RichMatch { .. } | ExprKind::LetElse { .. } | ExprKind::Try(_) | ExprKind::TryOr { .. }
-            | ExprKind::StaticRef { .. }
-            | ExprKind::TlsGet { .. } => {}
-        }
-    }
-    for sf in &spec.fns {
-        collect_cfn_refs(&sf.body, &mut cfn_addr_taken);
-    }
-
-    let mut ctx = LowerCtx {
-        spec,
-        ptr_size,
-        layout_cache: &layout_cache,
-        checked: opts.checked,
-        static_cpu_features: opts.static_cpu_features.or(tgt.static_cpu_features),
-        possible_cpu_features: opts
-            .possible_cpu_features
-            .unwrap_or(tgt.possible_cpu_features),
-        trapped_loc_set,
-        uncheckable_trapped_loc_set,
-        abort_id_map,
-        abort_layout_cache,
-        const_storage_cache: HashMap::new(),
-        global_storage_cache: HashMap::new(),
-        import_c_map,
-        dispatch_table_map,
-        fn_abi_map,
-        cfn_addr_taken,
-        fn_may_unsafe,
-        packed_inner_types,
-        ref_may_mutate_fns,
-        needed_rt_syms: BTreeSet::new(),
-        synth_drop_fns: HashMap::new(),
-        synth_drop_names_used: HashSet::new(),
-        synth_drop_c_fns: Vec::new(),
-        synth_deliver_fns: HashMap::new(),
-        synth_deliver_c_fns: Vec::new(),
-        cur_fn_name: String::new(),
-        cur_abi: None,
-        cur_addr_taken: HashSet::new(),
-        tmp_counter: 0,
-        reserved_names: HashSet::new(),
-        next_local_tag: -1,
-        handler_edges: Vec::new(),
-        var_meta_by_core: HashMap::new(),
-        view_join_carry_abort: HashMap::new(),
-    };
-
-    // Lower all user / specialized functions
-    let mut freeze_memo: HashMap<Type, bool> = HashMap::new();
-    let mut core_fns: Vec<CoreFn> = Vec::with_capacity(spec.fns.len());
-    for sf in &spec.fns {
-        core_fns.push(ctx.lower_spec_fn(sf, &mut freeze_memo)?);
-    }
-
-    // Append deterministically sorted synthesized actor delivery & drop helpers
-    ctx.synth_deliver_c_fns
-        .sort_by(|a, b| a.name.cmp(&b.name));
-    ctx.synth_drop_c_fns.sort_by(|a, b| a.name.cmp(&b.name));
-    core_fns.extend(ctx.synth_deliver_c_fns);
-    core_fns.extend(ctx.synth_drop_c_fns);
-
-    // Assemble deduplicated CoreImports: user imports-c + only needed runtime symbols
-    let mut user_c_imports: Vec<CoreImport> = Vec::new();
-    let mut user_import_names: HashSet<String> = HashSet::new();
-    for im in &spec.imports_c {
-        if !user_import_names.insert(im.c_name.clone()) {
-            continue;
-        }
-        let mut params = Vec::with_capacity(im.params.len());
-        let mut c_param_ext = BTreeMap::new();
-        for (idx, p) in im.params.iter().enumerate() {
-            params.push((p.name.clone(), param_to_core_type(p.mode, &p.ty)?));
-            if p.mode == Mode::Owned {
-                if let Some(ext) = c_type_ext_attr(&p.ty) {
-                    c_param_ext.insert(idx, ext);
-                }
-            }
-        }
-        let ret_type = if matches!(im.ret_ty, Type::Unit | Type::Never) {
-            CoreType::Void
-        } else {
-            type_to_core_scalar(&im.ret_ty)?
-        };
-        let c_ret_ext = if ret_type == CoreType::Void {
-            None
-        } else {
-            c_type_ext_attr(&im.ret_ty)
-        };
-        user_c_imports.push(CoreImport {
-            name: im.c_name.clone(),
-            params,
-            ret_type,
-            attrs: im.attrs.clone(),
-            c_ret_ext,
-            c_param_ext,
-        });
-    }
-    let mut all_imports = user_c_imports;
-    for sym in &ctx.needed_rt_syms {
-        if user_import_names.contains(sym) {
-            continue;
-        }
-        let ci = rt_c_import(sym).ok_or_else(|| {
-            format!(
-                "bedrock [lower]: internal error: unknown runtime symbol `{}`",
-                sym
-            )
-        })?;
-        all_imports.push(ci);
-    }
-
-    let mut core_dispatch_tables: Vec<CoreDispatchTable> =
-        Vec::with_capacity(spec.dispatch_tables.len());
-    for dt in &spec.dispatch_tables {
-        let entry0 = dt.entries.first().ok_or_else(|| {
-            format!(
-                "bedrock [lower]: dispatch table `{}` has no entries",
-                dt.name
-            )
-        })?;
-        let abi0 = ctx.fn_abi_map.get(entry0).ok_or_else(|| {
-            format!(
-                "bedrock [lower]: missing ABI for dispatch table `{}` entry `{}`",
-                dt.name, entry0
-            )
-        })?;
-        core_dispatch_tables.push(CoreDispatchTable {
-            name: dt.name.clone(),
-            cc: dt.cc,
-            entries: dt.entries.clone(),
-            param_types: abi0.c_params.iter().map(|(_, t)| *t).collect(),
-            ret_types: abi0.ret_types.clone(),
-        });
-    }
-
-    let mut prog = CoreProg {
-        imports: all_imports,
-        fns: core_fns,
-        dispatch_tables: core_dispatch_tables,
-    };
-
-    // Post-lowering whole-program analyses and verification passes
-    annotate_core_memory_attrs(&mut prog);
-    annotate_core_nocapture(&mut prog);
-    verify_core_prog(&prog)?;
-    check_target_feature_abi(&prog, tgt.pointer_size)?;
-    Ok(prog)
 }

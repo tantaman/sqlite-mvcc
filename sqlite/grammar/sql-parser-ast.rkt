@@ -117,83 +117,68 @@
 ;; Compile-Time Literal Appending Macro (Zero Allocation)
 ;; ============================================================================
 
-(define-syntax (append-lit! stx)
-  (syntax-case stx ()
-    [(_ dst str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [pushes
-             (for/list ([b (in-list bs)])
-               #`(bytes-push! dst (trunc u8 #,(datum->syntax stx b))))])
-       #`(begin #,@pushes))]))
+(define-syntax-rule (append-lit! dst str)
+  (bytes-append-lit! dst str))
 
 ;; Zero-allocation case-insensitive comparison of an `AstSpan` against a compile-time literal.
 ;; Rejects on length mismatch in a single comparison; never heap-allocates.
-(define-syntax (span-ci-eq-lit? stx)
-  (syntax-case stx ()
-    [(_ sql slen slab sp-expr str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [n  (length bs)]
-            [checks
-             (for/list ([b (in-list bs)] [i (in-naturals)])
-               (define lo (if (and (>= b 65) (<= b 90)) (+ b 32) b))
-               #`(= (ascii-lower-u8 (span-get-byte sql slen slab spv #,(datum->syntax stx i)))
-                    (trunc u8 #,(datum->syntax stx lo))))])
-       #`(let ([spv sp-expr])
-           (and (!= (field spv in-slab) SPAN_NULL)
-                (= (field spv len) #,(datum->syntax stx n))
-                #,@checks)))]))
+(define-syntax-rule (span-ci-eq-lit? sql slen slab sp-expr str)
+  (let ([spv sp-expr])
+    (let ([src (field spv in-slab)]
+          [off (field spv off)]
+          [len (field spv len)])
+      (cond
+        [(= src SPAN_SQL)
+         (and (<= off slen) (<= len (- slen off))
+              (let-view ([sub (sub-slice sql off len)])
+                (slice-eq-ci-lit? sub len str)))]
+        [(= src SPAN_SLAB)
+         (let-view ([(bs bn) (bytes-slice slab)])
+           (and (<= off bn) (<= len (- bn off))
+                (let-view ([sub (sub-slice bs off len)])
+                  (slice-eq-ci-lit? sub len str))))]
+        [else #f]))))
 
 ;; Zero-allocation push of a compile-time string literal into `a.slab`.
-(define-syntax (span-push-const-to-slab! stx)
-  (syntax-case stx ()
-    [(_ a str)
-     (let ([n (bytes-length (string->bytes/utf-8 (syntax-e #'str)))])
-       #`(with-view #:mut ([sl (field a slab)])
-           (let ([off0 (bytes-len sl)])
-             (append-lit! sl str)
-             (span-slab off0 #,(datum->syntax stx n)))))]))
+(define-syntax-rule (span-push-const-to-slab! a str)
+  (with-view #:mut ([sl (field a slab)])
+    (let ([off0 (bytes-len sl)])
+      (bytes-append-lit! sl str)
+      (span-slab off0 (- (bytes-len sl) off0)))))
 
 ;; Zero-allocation check whether current token is `TOK_IDENT` matching `str` (ASCII CI).
-(define-syntax (sp-cur-is-ident-ci-lit? stx)
-  (syntax-case stx ()
-    [(_ sql slen ps a str)
-     #'(and (= (with-view ([cur (field ps cur)]) (field cur kind)) TOK_IDENT)
-            (let ([sp (with-view ([cur (field ps cur)]) (span-from-tok cur))])
-              (with-view ([sl (field a slab)])
-                (span-ci-eq-lit? sql slen sl sp str))))]))
+(define-syntax-rule (sp-cur-is-ident-ci-lit? sql slen ps a str)
+  (and (= (with-view ([cur (field ps cur)]) (field cur kind)) TOK_IDENT)
+       (let ([sp (with-view ([cur (field ps cur)]) (span-from-tok cur))])
+         (with-view ([sl (field a slab)])
+           (span-ci-eq-lit? sql slen sl sp str)))))
 
 ;; Zero-allocation happy-path expect: `bytes-lit` is only constructed on syntax error.
-(define-syntax (sp-expect-lit! stx)
-  (syntax-case stx ()
-    [(_ sql slen ps a tok-expr str)
-     #'(if (= (with-view ([cur (field ps cur)]) (field cur kind)) tok-expr)
-           (sp-advance! sql slen ps a)
-           (let ([w (bytes-lit str)])
-             (sp-error-expected! sql slen ps a w)))]))
+(define-syntax-rule (sp-expect-lit! sql slen ps a tok-expr str)
+  (if (= (with-view ([cur (field ps cur)]) (field cur kind)) tok-expr)
+      (sp-advance! sql slen ps a)
+      (let ([w (bytes-lit str)])
+        (sp-error-expected! sql slen ps a w))))
 
 ;; Zero-allocation happy-path identifier parse.
-(define-syntax (sp-parse-ident-lit! stx)
-  (syntax-case stx ()
-    [(_ sql slen ps a str)
-     #'(let ([sp (sp-try-parse-ident! sql slen ps a)])
-         (if (span-is-null? sp)
-             (begin
-               (let ([w (bytes-lit str)])
-                 (sp-error-expected! sql slen ps a w))
-               (span-sql 0 0))
-             sp))]))
+(define-syntax-rule (sp-parse-ident-lit! sql slen ps a str)
+  (let ([sp (sp-try-parse-ident! sql slen ps a)])
+    (if (span-is-null? sp)
+        (begin
+          (let ([w (bytes-lit str)])
+            (sp-error-expected! sql slen ps a w))
+          (span-sql 0 0))
+        sp)))
 
 ;; Zero-allocation happy-path `[schema.]ident` parse.
-(define-syntax (sp-parse-schema-ident-lit! stx)
-  (syntax-case stx ()
-    [(_ sql slen ps a str out-schema)
-     #'(let ([first (sp-parse-ident-lit! sql slen ps a str)])
-         (mut-set! out-schema (span-null))
-         (if (sp-match! sql slen ps a TOK_DOT)
-             (begin
-               (mut-set! out-schema first)
-               (sp-parse-ident-lit! sql slen ps a str))
-             first))]))
+(define-syntax-rule (sp-parse-schema-ident-lit! sql slen ps a str out-schema)
+  (let ([first (sp-parse-ident-lit! sql slen ps a str)])
+    (mut-set! out-schema (span-null))
+    (if (sp-match! sql slen ps a TOK_DOT)
+        (begin
+          (mut-set! out-schema first)
+          (sp-parse-ident-lit! sql slen ps a str))
+        first)))
 
 ;; ============================================================================
 ;; Constants (exact match to sqlite/engine/constants.brk)
@@ -430,13 +415,11 @@
 
 ;; An absent select or expression has index -1. Check every arena offset
 ;; against the owning vector before copying out its plain descriptor.
-(define-syntax (ast-entry stx)
-  (syntax-case stx ()
-    [(_ a member index empty)
-     #'(let ([k (zext u64 index)])
-         (with-view ([pool a -> member])
-           (let-view ([(items nitems) (vec-slice pool)])
-             (if (< k nitems) (slice-ref items k) empty))))]))
+(define-syntax-rule (ast-entry a member index empty)
+  (let ([k (zext u64 index)])
+    (with-view ([pool a -> member])
+      (let-view ([(items nitems) (vec-slice pool)])
+        (if (< k nitems) (slice-ref items k) empty)))))
 
 (define-struct AstSpan #:layout c
   [off     : u64]

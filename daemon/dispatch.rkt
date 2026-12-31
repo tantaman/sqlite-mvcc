@@ -19,6 +19,8 @@
          DISPATCH_RYW_WAIT
          DISPATCH_STRONG_TASK
          DISPATCH_EXEC_LANE
+         DISPATCH_IVM_EVENTS_WAIT
+         DISPATCH_IVM_SUB_POLL_WAIT
          ROUTING_DEFAULT
          ROUTING_FORWARD
          ROUTING_REJECT
@@ -38,8 +40,10 @@
 (define-const DISPATCH_FORWARD      : i32 2)
 (define-const DISPATCH_READY_LEADER : i32 3)
 (define-const DISPATCH_RYW_WAIT     : i32 4)
-(define-const DISPATCH_STRONG_TASK  : i32 5)
-(define-const DISPATCH_EXEC_LANE    : i32 6)
+(define-const DISPATCH_STRONG_TASK     : i32 5)
+(define-const DISPATCH_EXEC_LANE         : i32 6)
+(define-const DISPATCH_IVM_EVENTS_WAIT   : i32 7)
+(define-const DISPATCH_IVM_SUB_POLL_WAIT : i32 8)
 
 (define-const ROUTING_DEFAULT : i32 0)
 (define-const ROUTING_FORWARD : i32 1)
@@ -75,14 +79,17 @@
   [exec-is-tx?       : bool]
   [exec-db-name      : Bytes]
   [exec-ref-name     : Bytes]
-  [exec-body         : Bytes])
+  [exec-body         : Bytes]
+  [ivm-after         : u64]
+  [ivm-wait-ms       : u64])
 
 (define-fn (make-sync-result [keep-alive? : bool] [close-after? : bool] [wire : Bytes]) -> DispatchResult
   (DispatchResult DISPATCH_SYNC_RESP keep-alive? close-after? #f #f #f 0 0
                   (bytes-empty) 0 0 0 0 0
                   (bytes-empty) (bytes-empty) (bytes-empty)
                   wire (TaskNone)
-                  0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)))
+                  0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)
+                  0 0))
 
 (define-fn (make-forward-result [peer-url : Bytes]
                                 [keep-alive? : bool]
@@ -98,7 +105,8 @@
                   peer-url method consistency routing hop min-raft
                   target bearer body
                   (bytes-empty) (TaskNone)
-                  0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)))
+                  0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)
+                  0 0))
 
 (define-fn (http-reason-phrase [status : i32]) -> Bytes
   (switch status
@@ -187,8 +195,11 @@
       (bytes-append-lit! out "\r\n"))
     (when retry-after?
       (bytes-append-lit! out "Retry-After: 1\r\n"))
-    (when retry-safe?
-      (bytes-append-lit! out "X-MVCC-Retry-Safe: 1\r\n"))
+    (cond
+      [retry-safe? (bytes-append-lit! out "X-MVCC-Retry-Safe: 1\r\n")]
+      ;; As in http_server.c: the statements may have run, so a commit must not be sent again.
+      [retry-after? (bytes-append-lit! out "X-MVCC-Retry-Safe: 0\r\n")]
+      [else (void)])
     out))
 
 (define-fn (format-http-wire-resp-raft [core : (Ref DaemonCoreState)]
@@ -313,7 +324,8 @@
                                       (bytes-empty) 0 0 0 0 0
                                       (bytes-empty) (bytes-empty) (bytes-empty)
                                       (bytes-empty) (TaskNone)
-                                      0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty))))
+                                      0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)
+                                      0 0)))
             (when (= (dsql-raft-leader-id rptr) 0)
               (let ([wire (format-http-wire-resp-raft core 503 (bytes-lit "application/json")
                                                       (bytes-lit "{\"status\":\"no_leader\"}")
@@ -341,7 +353,12 @@
                                       (bytes-lit "missing or invalid bearer token") keep-alive-in?)))
         (let ([need-rw    (or (= rid ROUTE_BRANCH_CREATE)
                               (= rid ROUTE_SNAP_CREATE)
-                              (= rid ROUTE_DB_SYNC))]
+                              (= rid ROUTE_DB_SYNC)
+                              (= rid ROUTE_DB_IVM_STEP)
+                              (= rid ROUTE_IVM_EVENTS)
+                              (= rid ROUTE_DB_IVM_SUBS)
+                              (= rid ROUTE_IVM_SUB_POLL)
+                              (= rid ROUTE_IVM_SUB_DELETE))]
               [need-admin (or (= rid ROUTE_BRANCH_DELETE)
                               (= rid ROUTE_BRANCH_PROMOTE)
                               (= rid ROUTE_BRANCH_RESET)
@@ -497,7 +514,11 @@
                   (var [task : DaemonTask
                              (daemon-task-create core origin-worker-id tw conn-id req-id
                                                  pp dbn rk ref-name
-                                                 is-exec (or (= role ROLE_READONLY) follower-local)
+                                                 ;; A session that began read-only says so itself. One that began on
+                                                 ;; the leader goes on after a change of leader: its commit fails then,
+                                                 ;; unless this node leads again.
+                                                 is-exec (or (= role ROLE_READONLY)
+                                                             (and follower-local (not has-baton)))
                                                  (= role ROLE_ADMIN) hb bi)])
                   (set-field! task consistency eff-cons)
                   (set-field! task min-raft-index eff-min-raft)
@@ -516,15 +537,56 @@
                             (if need-fwd-copy body (bytes-empty))
                             (bytes-empty)
                             (TaskSome task)
-                            0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)))))))
+                            0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)
+                            0 0))))))
 
           ;; 4. Control Plane / Admin / Branching / Cluster / Snapshot / Diff / Metrics / Exec Routes
-          (when (and (= rid ROUTE_DB_EXEC) (not (dsql-exec-lane-enabled?)))
+          (when (and (or (= rid ROUTE_DB_EXEC) (= rid ROUTE_DB_IVM_STEP) (= rid ROUTE_IVM_EVENTS)
+                         (= rid ROUTE_DB_IVM_SUBS) (= rid ROUTE_IVM_SUB_POLL) (= rid ROUTE_IVM_SUB_DELETE))
+                     (not (dsql-exec-lane-enabled?)))
             (return (sync-error-result! core 501 (bytes-lit "NOT_IMPLEMENTED")
                                         (bytes-lit "colocated exec lane is not linked in this build")
                                         keep-alive-in?)))
 
-          (let ([exec-is-tx (and (= rid ROUTE_DB_EXEC) (= (dsql-exec-lane-req-is-tx body) 1))])
+          (when (= rid ROUTE_IVM_SUB_POLL)
+            (let* ([raw-wait (field route ivm-wait-ms)]
+                   [wait-ms  (if (> raw-wait 30000) 30000 raw-wait)]
+                   [ready    (let-view ([sid (field route ref-name)]) (dsql-exec-lane-ivm-sub-ready sid))])
+              (if (or (= wait-ms 0) (!= ready 0))
+                  (begin
+                    (var [out : BoundedBuf (bbuf-new 256 (field (field core cfg) max-response-bytes))])
+                    (let ([st (let-view ([sid (field route ref-name)]) (daemon-handle-ivm-sub-poll sid out))])
+                      (let ([wire (let-view ([b (field out buf)])
+                                    (format-http-wire-resp-raft core st (bytes-lit "application/json")
+                                                                b keep-alive-in? #f is-head? #f #f #f 0))])
+                        (return (make-sync-result keep-alive-in? (not keep-alive-in?) wire)))))
+                  (let ([sid-copy (let-view ([sid (field route ref-name)]) (bytes-clone sid))])
+                    (return (DispatchResult DISPATCH_IVM_SUB_POLL_WAIT keep-alive-in? #f is-head? #f #f 0 0
+                                            (bytes-empty) 0 0 0 0 0
+                                            (bytes-empty) (bytes-empty) (bytes-empty)
+                                            (bytes-empty) (TaskNone)
+                                            0 0 #f #f (bytes-empty) sid-copy (bytes-empty)
+                                            0 wait-ms))))))
+
+          (when (= rid ROUTE_IVM_EVENTS)
+            (let* ([after-seq (field route ivm-after)]
+                   [raw-wait  (field route ivm-wait-ms)]
+                   [wait-ms   (if (> raw-wait 30000) 30000 raw-wait)]
+                   [cur-seq   (dsql-exec-lane-ivm-events-seq)])
+              (if (or (= wait-ms 0) (> cur-seq after-seq))
+                  (let* ([json-b (dsql-exec-lane-ivm-events-json after-seq)]
+                         [wire   (format-http-wire-resp-raft core 200 (bytes-lit "application/json")
+                                                             json-b keep-alive-in? #f is-head? #f #f #f 0)])
+                    (return (make-sync-result keep-alive-in? (not keep-alive-in?) wire)))
+                  (return (DispatchResult DISPATCH_IVM_EVENTS_WAIT keep-alive-in? #f is-head? #f #f 0 0
+                                          (bytes-empty) 0 0 0 0 0
+                                          (bytes-empty) (bytes-empty) (bytes-empty)
+                                          (bytes-empty) (TaskNone)
+                                          0 0 #f #f (bytes-empty) (bytes-empty) (bytes-empty)
+                                          after-seq wait-ms)))))
+
+          (let ([exec-is-tx (or (= rid ROUTE_DB_IVM_STEP)
+                                (and (= rid ROUTE_DB_EXEC) (= (dsql-exec-lane-req-is-tx body) 1)))])
             (cond
               [(and raft-on (not is-leader))
                (let ([is-mut-admin (or (= rid ROUTE_BRANCH_CREATE)
@@ -613,7 +675,8 @@
                           (if need-fwd-copy (bytes-clone body) (bytes-empty))
                           (bytes-empty)
                           (TaskNone)
-                          eff-rk req-consistency exec-ro exec-is-tx dbn eff-rn body)))))
+                          eff-rk req-consistency exec-ro exec-is-tx dbn eff-rn body
+                          0 0)))))
 
           (var [out : BoundedBuf (bbuf-new 512 (field (field core cfg) max-response-bytes))])
           (var [st : i32 200])
@@ -667,6 +730,18 @@
                (set! st (daemon-handle-manifests-upload body out))]
               [(= rid ROUTE_MANIFEST_DELETE)
                (set! st (daemon-handle-manifest-delete refn out))]
+              [(= rid ROUTE_DB_IVM_STEP)
+               (set! st (daemon-handle-db-ivm-step core dbn (field route ref-kind) refn body
+                                                   (or (= role ROLE_READONLY)
+                                                       (and raft-on (not is-leader)))
+                                                   out))]
+              [(= rid ROUTE_DB_IVM_SUBS)
+               (set! st (daemon-handle-db-ivm-sub-register core dbn (field route ref-kind) refn body
+                                                           (or (= role ROLE_READONLY)
+                                                               (and raft-on (not is-leader)))
+                                                           out))]
+              [(= rid ROUTE_IVM_SUB_DELETE)
+               (set! st (daemon-handle-ivm-sub-remove refn out))]
               [else
                ;; Admin POST routes accepting optional/required JSON body
                (let ([ar (daemon-parse-admin-json body)])

@@ -99,8 +99,6 @@ impl<'a> CheckEnv<'a> {
                 loc: Loc::unknown(),
             },
         );
-        env.effect_by_name
-            .insert("SuspendWait".into(), KRef::local("SuspendWait"));
         env.update_local_decls(m);
         env
     }
@@ -165,24 +163,6 @@ impl<'a> CheckEnv<'a> {
         }
     }
 
-    pub fn visible_may_suspend_fns(&self) -> HashMap<KRef, String> {
-        self.store
-            .may_suspend_fns
-            .iter()
-            .filter(|(_, s)| self.access[s.module] != Access::None)
-            .map(|(k, s)| (*k, s.decl.clone()))
-            .collect()
-    }
-
-    pub fn visible_may_actor_suspend_fns(&self) -> HashSet<KRef> {
-        self.store
-            .may_actor_suspend_fns
-            .iter()
-            .filter(|(_, s)| self.access[s.module] != Access::None)
-            .map(|(k, _)| *k)
-            .collect()
-    }
-
     pub fn visible_may_impure_c_fns(&self) -> HashMap<KRef, String> {
         self.store
             .may_impure_c_fns
@@ -202,26 +182,8 @@ impl<'a> CheckEnv<'a> {
         )
     }
 
-    pub fn visible_fns(&self) -> impl Iterator<Item = (&KRef, &DFn)> {
-        self.fns.iter().chain(
-            self.store
-                .fns
-                .iter()
-                .filter(|(k, s)| self.access[s.module] != Access::None && !self.fns.contains_key(k))
-                .map(|(k, s)| (k, &s.decl)),
-        )
-    }
-
-    pub fn visible_dispatch_tables(&self) -> impl Iterator<Item = (&KRef, &DDispatchTable)> {
-        self.dispatch_tables.iter().chain(
-            self.store
-                .dispatch_tables
-                .iter()
-                .filter(|(k, s)| {
-                    self.access[s.module] != Access::None && !self.dispatch_tables.contains_key(k)
-                })
-                .map(|(k, s)| (k, &s.decl)),
-        )
+    pub fn dispatch_tables(&self) -> DeclTable<'_, DDispatchTable> {
+        DeclTable::layered(&self.dispatch_tables, &self.store.dispatch_tables, &self.access)
     }
 
     pub fn layout(&self, ptr_size: usize) -> LayoutEnv<'_> {
@@ -381,16 +343,23 @@ impl<'a> CheckEnv<'a> {
         )
     }
 
+    /// How an imported function suspends, if it may: by `"Suspend"` or `"SuspendWait"`. With
+    /// `actor_only`, None for one that only does the latter.
+    pub fn imported_suspension(&self, r: &KRef, actor_only: bool) -> Option<&str> {
+        let kind = self.imported_text(&self.store.suspending_fns, r)?;
+        (!actor_only || self.store.actor_suspending_fns.contains(r)).then_some(kind)
+    }
+
     /// The package that keeps an imported struct opaque, if any.
     fn opaque_struct_pkg(&self, r: &KRef) -> Option<&str> {
-        self.opaque_pkg(&self.store.opaque_structs, r)
+        self.imported_text(&self.store.opaque_structs, r)
     }
 
     fn opaque_union_pkg(&self, r: &KRef) -> Option<&str> {
-        self.opaque_pkg(&self.store.opaque_unions, r)
+        self.imported_text(&self.store.opaque_unions, r)
     }
 
-    fn opaque_pkg<'e>(&'e self, stored: &'e HashMap<KRef, Stored<String>>, r: &KRef) -> Option<&'e str> {
+    fn imported_text<'e>(&'e self, stored: &'e HashMap<KRef, Stored<String>>, r: &KRef) -> Option<&'e str> {
         let s = stored.get(r)?;
         (self.access[s.module] != Access::None).then_some(s.decl.as_str())
     }
@@ -13902,6 +13871,37 @@ fn check_pod_union_field_ty(
     }
 }
 
+/// Calls to a `#:drop` function are not in the source, so nothing else checks that they fit.
+fn check_drop_fn(s: &DStruct, env: &CheckEnv<'_>) -> Result<(), String> {
+    let Some(drop_fn) = &s.drop_fn else {
+        return Ok(());
+    };
+    let of_params = |forall: &[String]| {
+        let params = forall.iter().cloned().map(Type::Var).collect();
+        Type::Struct(KRef::qualified(&env.mod_path, &s.name), params)
+    };
+    let fits = match env.lookup_fn(drop_fn) {
+        Some((_, FnCalleeDecl::Fn(f))) => {
+            let is_receiver = |p: &KParam| p.mode == Mode::Mut && p.ty == of_params(&f.forall);
+            matches!(&f.params[..], [p] if is_receiver(p))
+                && f.forall.len() == s.forall.len()
+                && f.ret_ty == Type::Unit
+                && f.requires.is_empty()
+        }
+        _ => false,
+    };
+    if fits {
+        return Ok(());
+    }
+    Err(format!(
+        "bedrock [elaborate]: {}: #:drop function `{}` of struct `{}` must be a `define-fn` that takes only a `(Mut {})`, returns Unit and has no #:requires",
+        s.loc,
+        drop_fn.name,
+        s.name,
+        of_params(&s.forall)
+    ))
+}
+
 /// Pass 1 entrypoint: elaborate every declaration in `m` against `imported`.
 pub fn elaborate_module<'a>(
     m: &ParsedModule,
@@ -14844,6 +14844,9 @@ pub fn elaborate_module<'a>(
 
     // Pass 1B: Refresh local elaborated signatures & folded consts in-place, then elaborate bodies
     env.update_local_decls(&sig_m);
+    for s in &sig_m.structs {
+        check_drop_fn(s, &env)?;
+    }
     let env1 = &env;
     let mut out = sig_m;
 
@@ -14907,7 +14910,14 @@ pub fn elaborate_module<'a>(
         }
     }
 
+    let mut test_names = HashSet::new();
     for t in &mut out.tests {
+        if !test_names.insert(t.name.clone()) {
+            return Err(format!(
+                "bedrock [elaborate]: {}: there is already a define-test `{}`",
+                t.loc, t.name
+            ));
+        }
         let mut ctx = ElabCtx::new(&env1);
         if let Some(ref mut p) = t.prop_param {
             p.ty = ctx.elab_type(&p.ty, &t.loc)?;

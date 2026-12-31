@@ -5,8 +5,6 @@
 (require "crc32-tables.rkt")
 (provide crc32-slice crc32-portable)
 
-(define-const CRC32_TABLE : (Array u32 2048) (crc32-table))
-
 (define-fn (crc32-entry [idx : u64]) -> u32
   #:inline always
   #:requires (< idx 2048)
@@ -92,8 +90,8 @@
   #:target (arm-crc32 arm-pmull)
   (cond
     [(< n 32) (crc32-serial s n 0 #xffffffff)]
-    [(< n 240) (crc32-stripes 2 s n crc32-fold crc32-finish)]
-    [else (crc32-stripes 15 s n crc32-fold crc32-finish)]))
+    [(< n 240) (crc32-stripes-2 s n crc32-load crc32-fold crc32-finish)]
+    [else (crc32-stripes-15 s n crc32-load crc32-fold crc32-finish)]))
 
 ;; PCLMULQDQ handles the same polynomial product. Use the IEEE table
 ;; to reduce the last pair and tail since x86 CRC32 uses CRC32C.
@@ -114,7 +112,7 @@
 (define-fn (crc32-pclmul [s : (Ref (Slice u8 n))] [n : u64]) -> u32
   #:target pclmul
   #:requires (>= n 80)
-  (crc32-stripes 5 s n crc32-fold-x86 crc32-finish-x86))
+  (crc32-stripes-5 s n crc32-load crc32-fold-x86 crc32-finish-x86))
 
 (define-fn (crc32-slice [s : (Ref (Slice u8 n))] [n : u64]) -> u32
   (cond

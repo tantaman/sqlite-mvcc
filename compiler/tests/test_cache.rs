@@ -295,22 +295,34 @@ fn module_artifact_cache_invalidation_manifest_trapped_and_corrupt_art() {
         "build after restoring field",
     );
 
-    // Corrupt `.art` files -> build still succeeds by re-checking and repairing `.art`.
+    // Corrupt stored files -> every command still succeeds by re-checking and repairing them.
     let check_dir = repo.dir.join(".bedrock-proof-cache/check");
-    let mut corrupted = 0usize;
-    for dir in fs::read_dir(&check_dir).unwrap() {
-        for file in fs::read_dir(dir.unwrap().path()).unwrap() {
-            let p = file.unwrap().path();
-            if p.extension().is_some_and(|e| e == "art") {
-                fs::write(&p, b"not-a-valid-artifact").unwrap();
-                corrupted += 1;
-            }
+    let stored = |kind: &str| -> Vec<PathBuf> {
+        let dirs = fs::read_dir(&check_dir).unwrap();
+        let files = dirs.flat_map(|dir| fs::read_dir(dir.unwrap().path()).unwrap());
+        let files = files.map(|file| file.unwrap().path());
+        files.filter(|p| p.extension().is_some_and(|e| e == kind)).collect()
+    };
+    let corrupt = |kind: &str| {
+        let files = stored(kind);
+        assert!(files.len() >= 3, "expected at least 3 .{kind} files, found {}", files.len());
+        for p in files {
+            fs::write(&p, b"not-a-valid-artifact").unwrap();
         }
-    }
-    assert!(corrupted >= 3, "expected at least 3 .art files, found {corrupted}");
+    };
+    let is_corrupt = |p: &PathBuf| fs::read(p).unwrap() == b"not-a-valid-artifact";
+    // Only commands that need all of every module read `.art`.
+    let report = assert_ok(&repo.bedrockc(&["audit", "beta/use.rkt"]), "audit");
+    let arts = stored("art").len();
+    corrupt("art");
+    let again = assert_ok(&repo.bedrockc(&["audit", "beta/use.rkt"]), "audit with corrupt .art");
+    assert_eq!(again, report);
+    let repaired = arts - stored("art").iter().filter(|p| is_corrupt(p)).count();
+    assert_eq!(repaired, 3, "the 3 modules should have been checked again");
+    corrupt("whole");
     let s_rec = assert_ok(
         &repo.bedrockc(&["build", "beta/use.rkt", "-o", "use.o", "--profile"]),
-        "recover from corrupt .art",
+        "recover from corrupt .whole",
     );
     assert!(s_rec.contains("modules:     3 checked, 0 cached"), "{s_rec}");
     let s_repaired = assert_ok(
@@ -354,7 +366,7 @@ fn affected_test_selection_skips_unaffected_and_tracks_transitive_deps() {
   [val : u64])
 
 (define-fn (make-res [v : u64]) -> Res (Res v))
-(define-fn (res-drop [r : Res]) -> Unit (void))
+(define-fn (res-drop [r : (Mut Res)]) -> Unit (void))
 
 (define-fn (fn-a [x : u64]) -> u64 (+ x 1))
 (define-fn (fn-b [x : u64]) -> u64 (+ x 2))

@@ -108,6 +108,7 @@
   RtVolcanoPlan
   RtStmt
   RtDbConn
+  RtRootPin
 
   ;; Execution environment & query structs
   RtResultSet OptSharedRs RsNone RsSome
@@ -564,6 +565,13 @@
   [db-handle     : u64]
   [engine-handle : u64]
   [worker-ptr    : (Ptr u8)])
+
+(define-struct RtRootPin
+  [engine-handle : u64]
+  [sdb           : (Shared RtSharedDb)]
+  [tx            : (OptionalBox TxState)]
+  [stripe        : u8]
+  [cat           : (Shared RtCatalogSnap)])
 
 ;; ============================================================================
 ;; Execution Environment, Scopes, CTEs & UDF Context

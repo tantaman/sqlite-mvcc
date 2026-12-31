@@ -47,6 +47,7 @@
   rt-cat-box-to-token
   rt-cat-token-clone
   rt-cat-token-release!
+  rt-begin-catalog-tx-slot!
 
   ;; Active connection / collation helpers
   rt-custom-collate

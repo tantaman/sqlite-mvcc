@@ -7,12 +7,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use crate::expand::{extract_lang_from_source, resolve_collection_path};
 use crate::explore::tokens::{lex, tree, List, Node, Tok};
 use crate::package::{parse_package_manifest_str, repo_rel, PackageDef};
+use crate::parallel::in_parallel;
 
 pub type DefId = usize;
 
@@ -695,33 +695,6 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 fn read_all(root: &Path, paths: Vec<PathBuf>) -> Vec<SourceFile> {
     let read = |p: &PathBuf| Some(SourceFile::new(root, std::fs::canonicalize(p).ok()?, read_lossy(p)?));
     in_parallel(&paths, read).into_iter().flatten().collect()
-}
-
-/// `f` of each item, in order, worked out on several threads with room for deep recursion.
-pub fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let workers = if cfg!(target_family = "wasm") {
-        1
-    } else {
-        std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(items.len())
-    };
-    if workers <= 1 {
-        return items.iter().map(f).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        while let Some((i, item)) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, items.get(i)?))) {
-            done.push((i, f(item)));
-        }
-        done
-    };
-    let mut out: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let spawn = || std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, work).expect("cannot start a thread");
-        let handles: Vec<_> = (0..workers).map(|_| spawn()).collect();
-        handles.into_iter().flat_map(|h| h.join().expect("a worker thread panicked")).collect()
-    });
-    out.sort_by_key(|(i, _)| *i);
-    out.into_iter().map(|(_, r)| r).collect()
 }
 
 fn read_lossy(path: &Path) -> Option<String> {

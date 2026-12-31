@@ -1018,3 +1018,43 @@ fn dbm_exhaustive_4bit_soundness_sweep() {
     }
     assert!(checked > 1500 && proven_cnt > 100, "4-bit sweep ran {checked} checks, proved {proven_cnt}");
 }
+
+#[test]
+fn ashr_shift_above_u32_max_clamps_instead_of_truncating() {
+    // Shifting -8i64 right by 2^32 must sign-fill to -1 (0xFFFF_FFFF_FFFF_FFFF),
+    // NOT truncate the shift amount modulo 2^32 to 0 (which would return -8).
+    let expr = Ix::BinOp(
+        IxBinOp::AShr,
+        Box::new(Ix::Lit(-8, 64)),
+        Box::new(Ix::Lit(1i128 << 32, 64)),
+        64,
+    );
+    assert_eq!(eval_const_ix(&expr), Some((u64::MAX as u128, 64)));
+}
+
+#[test]
+fn ix_field_keys_do_not_collide_in_canon_or_z3() {
+    let f1 = Ix::field("a_b".to_string(), vec!["c".to_string()], 64, false);
+    let f2 = Ix::field("a".to_string(), vec!["b_c".to_string()], 64, false);
+    let v = Ix::Var("a_b_c".to_string(), 64, false);
+    let (_, goal_canon) = canonicalize_obligation(&[], &Ip::Cmp(IxCmpOp::Eq, f1.clone(), f2.clone(), false));
+    // Distinct field paths must map to distinct canonical variables.
+    match goal_canon {
+        Ip::Cmp(IxCmpOp::Eq, a, b, false) => assert_ne!(a, b),
+        other => panic!("unexpected canonical goal: {other:?}"),
+    }
+    let (_, goal_var) = canonicalize_obligation(&[], &Ip::Cmp(IxCmpOp::Eq, f1.clone(), v.clone(), false));
+    match goal_var {
+        Ip::Cmp(IxCmpOp::Eq, a, b, false) => assert_ne!(a, b),
+        other => panic!("unexpected canonical goal: {other:?}"),
+    }
+    if let Ok(mut z3) = crate::z3_ffi::Z3Worker::new(5_000_000) {
+        let verdict = z3
+            .check_obligation(&[], &Ip::Cmp(IxCmpOp::Eq, f1, f2, false))
+            .unwrap();
+        assert!(
+            matches!(verdict, crate::z3_ffi::Z3Verdict::Refuted(_)),
+            "distinct field paths a_b.c and a.b_c must not collide in Z3: {verdict:?}"
+        );
+    }
+}

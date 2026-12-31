@@ -87,6 +87,11 @@ jobs:
           PY
           rm -f /tmp/leaks_probe.c /tmp/leaks_probe
 
+      - name: Ensure Node.js 24 (for node:sqlite differential & WASM fuzzers)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       - name: Ensure Rust toolchain (cargo / rustc)
         run: |
           if ! command -v cargo >/dev/null 2>&1; then
@@ -165,7 +170,7 @@ jobs:
 
       - name: Build native library, CLI, daemon, tests, fuzzers, SLT, ASan, TSan & UBSan
         run: |
-          make all test-production test-integrity test-alter-types test-multiprocess test-crash-torture test-power-loss test-native-sim test-branching test-replication test-daemon-server test-sql-ext fuzz-concurrent slt asan tsan ubsan
+          make all test-production test-integrity test-alter-types test-multiprocess test-crash-torture test-power-loss test-native-sim test-branching test-replication test-daemon-server test-sql-ext test-hybrid-torture test-code-branch-torture fuzz-concurrent fuzz-daemon-raft sql-eval-bridge slt asan tsan ubsan
 
       - name: Test Rust compiler (bedrockc)
         run: |
@@ -209,10 +214,11 @@ jobs:
             TSAN_OPTIONS="halt_on_error=1" ./build/test_alter_and_types_tsan
           fi
 
-      - name: Run deterministic power-loss & native scheduling suites
+      - name: Run deterministic power-loss, native scheduling & Bedrock DST suites
         run: |
           ./build/test_power_loss
           ./build/test_native_sim
+          make test-dst-mvcc test-dst-raft
 
       - name: Run object-storage, branching & logical replication suites (ASan & TSan)
         run: |
@@ -254,9 +260,29 @@ jobs:
           ./build/test_crash_torture
           ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/test_crash_torture_asan
 
-      - name: Run SQL extensions differential suite
+      - name: Run SQL extensions, SSI isolation, metamorphic, TPC-H & hybrid/branch torture suites
         run: |
           ./build/test_sql_ext
+          ASAN_OPTIONS="halt_on_error=1" ./build/test_isolation_ssi_asan
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/test_metamorphic_asan
+          python3 tests/sql_suites/run_tpch.py
+          ./build/test_hybrid_torture
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/test_hybrid_torture_asan
+          ./build/test_code_and_branch_torture
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/test_code_and_branch_torture_asan
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_hybrid_torture_tsan
+            setarch "$(uname -m)" -R env TSAN_OPTIONS="halt_on_error=1" ./build/test_code_and_branch_torture_tsan
+          else
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_hybrid_torture_tsan
+            TSAN_OPTIONS="halt_on_error=1" ./build/test_code_and_branch_torture_tsan
+          fi
+
+      - name: Run RFC 8259 JSONTestSuite (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          bash tests/sql_suites/fetch_upstream.sh json
+          make test-json-suite
 
       - name: Run sqllogictest smoke suite (slt_mvcc)
         run: |
@@ -306,6 +332,8 @@ jobs:
           ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/fuzz_object_asan --quick
           ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/fuzz_libfuzzer_asan --iters 8000
           ASAN_OPTIONS="halt_on_error=1" ./build/fuzz_daemon_proto_asan --iters 15000
+          ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" ./build/fuzz_daemon_raft_asan --quick
+          if [ -f tests/stock_schemas/sqlite_diff_fuzz.test.mjs ]; then node --test tests/stock_schemas/sqlite_diff_fuzz.test.mjs; fi
           ./build/test_correctness_fixes_ubsan
           ./build/test_alter_and_types_ubsan
           ./build/test_s3_backend_ubsan
@@ -327,14 +355,32 @@ jobs:
         if: runner.os == 'Linux' && runner.arch == 'X64'
         run: make fuzz-seeds
 
-      - name: Run coverage-guided libFuzzer (Linux, ASan + UBSan)
+      - name: Compare with SQLite through the daemon, Raft and the JavaScript client (Linux x64)
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: make fuzz-rings
+
+      - name: Restore persisted libFuzzer corpora (Linux)
+        if: matrix.platform == 'linux'
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/fuzzer_corpus_core
+            build/fuzzer_corpus_daemon
+          key: libfuzzer-corpora-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: |
+            libfuzzer-corpora-${{ runner.arch }}-
+
+      - name: Run coverage-guided libFuzzer with structured seed corpus (Linux, ASan + UBSan)
         if: matrix.platform == 'linux'
         run: |
           make fuzz-libfuzzer fuzz-daemon-libfuzzer
+          mkdir -p build/fuzzer_corpus_core build/fuzzer_corpus_daemon
+          ./build/fuzz_libfuzzer_asan --export-corpus build/fuzzer_corpus_core
+          ./build/fuzz_daemon_proto_asan --export-corpus build/fuzzer_corpus_daemon
           ASAN_OPTIONS="halt_on_error=1:detect_leaks=0" \
-            ./build/fuzz_libfuzzer -max_total_time=20 -max_len=8192 -print_final_stats=1
+            ./build/fuzz_libfuzzer build/fuzzer_corpus_core -max_total_time=30 -max_len=8192 -print_final_stats=1
           ASAN_OPTIONS="halt_on_error=1" \
-            ./build/fuzz_daemon_proto -max_total_time=15 -max_len=8192 -print_final_stats=1
+            ./build/fuzz_daemon_proto build/fuzzer_corpus_daemon -max_total_time=20 -max_len=8192 -print_final_stats=1
 
       - name: Build & test freestanding wasm32 SQLite + branching (Linux)
         if: matrix.platform == 'linux'

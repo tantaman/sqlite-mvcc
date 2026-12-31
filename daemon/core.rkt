@@ -101,7 +101,11 @@
          daemon-handle-manifests-list
          daemon-handle-manifest-delete
          daemon-handle-db-exec
-         daemon-handle-db-exec-ex)
+         daemon-handle-db-exec-ex
+         daemon-handle-db-ivm-step
+         daemon-handle-db-ivm-sub-register
+         daemon-handle-ivm-sub-poll
+         daemon-handle-ivm-sub-remove)
 
 ;; ============================================================================
 ;; Constants
@@ -1183,7 +1187,19 @@
                                     [ref-kind : i32]
                                     [ref-name : (Ref Bytes)]
                                     [readonly-req? : bool]) -> AcquireRes
-  (daemon-registry-acquire-ex core db-name ref-kind ref-name readonly-req? #f))
+  (let ([ar (daemon-registry-acquire-ex core db-name ref-kind ref-name readonly-req? #f)])
+    (when (and (field ar ok?) (= ref-kind DSQL_REF_BRANCH) (not readonly-req?))
+      (let-view ([opt (field ar eng)])
+        (match opt
+          [(EngSome sh)
+           (let-view ([me (shared-deref sh)])
+             (let-view ([e (field me engine)])
+               (dsql-exec-lane-ivm-bind! e db-name ref-name
+                                         (field (field core cfg) stmt-timeout-ms)
+                                         (field (field core cfg) time-slice-us)
+                                         #f)))]
+          [(EngNone) (void)])))
+    ar))
 
 (define-fn (daemon-registry-evict-idle! [core : (Ref DaemonCoreState)]) -> Unit
   (let ([idle-ms (field (field core cfg) engine-idle-ms)])
@@ -1524,7 +1540,9 @@
                     wds (zext u64 worker-id)
                     (lambda ([sh : (Ref (Shared (Mutex WatchdogSlot)))]) (shared-clone sh))
                     (share (mutex-new (WatchdogSlot 0 -1 #f #f 0))))))]
-          [gen (+ 1 (shl (zext u64 worker-id) 32))])
+          ;; A daemon that restarts with the same baton secret must not hand out the batons it gave
+          ;; before: an old one would then open another client's transaction.
+          [gen (let ([rnd (dsql-os-fill-random 8)]) (shr (bytes-window-u64 rnd 0) 1))])
       (DaemonWorkerState
         worker-id max-s gen
         (hashmap-new #:types (u64 DaemonTask))
@@ -4023,7 +4041,6 @@
          (let-view ([et (field (field core metrics) errors-total)])
            (atomic-fetch-add! et 1 #:order relaxed))
          500]))))
-
 (define-fn (daemon-handle-db-exec [core : (Ref DaemonCoreState)]
                                   [db-name : (Ref Bytes)]
                                   [ref-kind : i32]
@@ -4033,3 +4050,69 @@
                                   [out : (Mut BoundedBuf)]) -> i32
   (var [lost : i32 0])
   (daemon-handle-db-exec-ex core db-name ref-kind ref-name body readonly-token? #f out lost))
+
+(define-fn (daemon-handle-db-ivm-step [core : (Ref DaemonCoreState)]
+                                      [db-name : (Ref Bytes)]
+                                      [ref-kind : i32]
+                                      [ref-name : (Ref Bytes)]
+                                      [body : (Ref Bytes)]
+                                      [readonly-token? : bool]
+                                      [out : (Mut BoundedBuf)]) -> i32
+  (let ([eff-ro (or readonly-token? (= ref-kind DSQL_REF_SNAPSHOT))])
+    (begin (var [ar : AcquireRes (daemon-registry-acquire core db-name ref-kind ref-name eff-ro)])
+      (unless (field ar ok?)
+        (let ([st (field ar http-status)])
+          (let-view ([em (field ar err-msg)])
+            (daemon-format-error-json! out (acquire-err-code st) 0 em))
+          (return st)))
+      (match (replace-field! ar eng (EngNone))
+        [(EngSome sh)
+         (let ([timeout-ms (field (field core cfg) stmt-timeout-ms)]
+               [slice-us   (field (field core cfg) time-slice-us)])
+           (let ([resp (let-view ([me (shared-deref sh)])
+                         (let-view ([e (field me engine)])
+                           (when (= ref-kind DSQL_REF_BRANCH)
+                             (dsql-exec-lane-ivm-bind! e db-name ref-name timeout-ms slice-us #t))
+                           (dsql-exec-lane-ivm-step! e body eff-ro timeout-ms slice-us)))])
+             (registry-touch-engine! sh (dsql-os-now-ms))
+             (append-exec-lane-resp! resp out)))]
+        [(EngNone)
+         (daemon-format-error-json! out (bytes-lit "INTERNAL") 0 (bytes-lit "engine unavailable"))
+         500]))))
+
+(define-fn (daemon-handle-db-ivm-sub-register [core : (Ref DaemonCoreState)]
+                                              [db-name : (Ref Bytes)]
+                                              [ref-kind : i32]
+                                              [ref-name : (Ref Bytes)]
+                                              [body : (Ref Bytes)]
+                                              [readonly-token? : bool]
+                                              [out : (Mut BoundedBuf)]) -> i32
+  (let ([eff-ro (or readonly-token? (= ref-kind DSQL_REF_SNAPSHOT))])
+    (begin (var [ar : AcquireRes (daemon-registry-acquire core db-name ref-kind ref-name eff-ro)])
+      (unless (field ar ok?)
+        (let ([st (field ar http-status)])
+          (let-view ([em (field ar err-msg)])
+            (daemon-format-error-json! out (acquire-err-code st) 0 em))
+          (return st)))
+      (match (replace-field! ar eng (EngNone))
+        [(EngSome sh)
+         (let ([timeout-ms (field (field core cfg) stmt-timeout-ms)]
+               [slice-us   (field (field core cfg) time-slice-us)])
+           (let ([resp (let-view ([me (shared-deref sh)])
+                         (let-view ([e (field me engine)])
+                           (when (= ref-kind DSQL_REF_BRANCH)
+                             (dsql-exec-lane-ivm-bind! e db-name ref-name timeout-ms slice-us #t))
+                           (dsql-exec-lane-ivm-sub-register! e body eff-ro timeout-ms slice-us)))])
+             (registry-touch-engine! sh (dsql-os-now-ms))
+             (append-exec-lane-resp! resp out)))]
+        [(EngNone)
+         (daemon-format-error-json! out (bytes-lit "INTERNAL") 0 (bytes-lit "engine unavailable"))
+         500]))))
+
+(define-fn (daemon-handle-ivm-sub-poll [sub-id : (Ref Bytes)] [out : (Mut BoundedBuf)]) -> i32
+  (let ([resp (dsql-exec-lane-ivm-sub-poll! sub-id)])
+    (append-exec-lane-resp! resp out)))
+
+(define-fn (daemon-handle-ivm-sub-remove [sub-id : (Ref Bytes)] [out : (Mut BoundedBuf)]) -> i32
+  (let ([resp (dsql-exec-lane-ivm-sub-remove! sub-id)])
+    (append-exec-lane-resp! resp out)))

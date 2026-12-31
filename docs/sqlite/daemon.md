@@ -92,19 +92,28 @@ make daemon
 
 ### Tagged value encoding
 
-To preserve exact 64-bit integers (beyond IEEE-754 `2^53`) and arbitrary binary blobs in JSON:
+To preserve exact 64-bit integers (beyond IEEE-754 `2^53`), every double, text with any bytes, and arbitrary binary blobs in JSON:
 
 | SQLite / Rich Type | JSON Encoding |
 | :-- | :-- |
 | `NULL` | `{"type":"null"}` |
 | `INTEGER` | `{"type":"integer","value":"9223372036854775807"}` |
 | `REAL` | `{"type":"float","value":3.25}` |
+| `REAL`, infinite | `{"type":"float","value":"Infinity"}` or `"-Infinity"` |
 | `TEXT` / `ENUM` | `{"type":"text","value":"hello"}` |
+| `TEXT` that is not valid UTF-8 | `{"type":"text","base64":"/w=="}` |
 | `BLOB` | `{"type":"blob","base64":"AAEC/w=="}` |
 | `BOOLEAN` | `{"type":"boolean","value":true}` |
 | `UUID` | `{"type":"uuid","value":"550e8400-e29b-41d4-a716-446655440000"}` |
 | `JSON` / `JSONB` | `{"type":"json","value":{"key":"val"}}` |
 | `ARRAY` | `{"type":"array","value":[1,2,3]}` |
+
+Arguments use the same encoding, so a value from an answer can be sent back as it is.
+
+- **`REAL`:** The number reads back as exactly the same double. It has 15 significant digits, or 16 or 17 if it needs them: `0.1 + 0.2` is `0.30000000000000004`, not the `0.3` that `CAST(… AS TEXT)` gives. `-0.0` keeps its sign. SQLite has no NaN: it is `NULL`.
+- **`TEXT`:** SQLite does not check that text is valid UTF-8, so `CAST(x'ff' AS TEXT)` and `char(0xD800)` have no JSON string. They come as `base64`. A NUL in valid text is `\u0000`.
+- **`JSON` and `ARRAY`:** The value is the text that SQL has for it. A `REAL` inside has at most 15 digits, and a byte that is not valid UTF-8 becomes U+FFFD.
+- **Everything else in an answer** (column names, declared types, error messages, SQL in a diff) also has U+FFFD for such a byte. An answer is always valid JSON.
 
 ### Data plane (`POST /v1/dbs/{db}/pipeline` and `/execute`)
 
@@ -191,6 +200,9 @@ make test-daemon-server && ./build/test_daemon_server
 make build/test_daemon_server_asan build/test_daemon_server_tsan
 ./build/test_daemon_server_asan
 ./build/test_daemon_server_tsan
+
+# Random SQL through the daemon, compared with stock SQLite, while the daemon is killed (docs/sqlite/fuzzing.md)
+make fuzz-rings
 
 # Protocol libFuzzer target
 make fuzz-daemon-libfuzzer && ./build/fuzz_daemon_proto

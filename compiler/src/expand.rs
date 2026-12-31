@@ -12,6 +12,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::parallel::in_parallel;
 use crate::sexpr::{parse_file_outline, ParsedFile, SExpr, SExprKind};
 use crate::sha256::{sha256_bytes, Sha256};
 
@@ -42,6 +43,20 @@ impl SourceFile {
                 }
             }
         })
+    }
+
+    fn read_preparsed(path: &Path) -> Option<Self> {
+        let f = Self::read(path)?;
+        if f.is_utf8 {
+            let _ = f.hash();
+            if matches!(
+                f.lang.as_deref(),
+                Some("bedrock" | "bedrock/abi" | "bedrock/package" | "actor") | None
+            ) {
+                let _ = f.outline();
+            }
+        }
+        Some(f)
     }
 
     pub fn from_text(path: &Path, text: String) -> Self {
@@ -78,6 +93,25 @@ pub struct SourceIndex {
 }
 
 impl SourceIndex {
+    pub fn has(&self, canon: &Path) -> bool {
+        self.files.contains_key(canon)
+    }
+
+    /// Read, hash, and outline uncached canonical files in parallel across worker threads.
+    pub fn preload_parallel(&mut self, paths: &[PathBuf]) {
+        let missing: Vec<&PathBuf> = paths
+            .iter()
+            .filter(|p| !self.files.contains_key(p.as_path()))
+            .collect();
+        if missing.len() < 2 {
+            return;
+        }
+        let loaded = in_parallel(&missing, |p| SourceFile::read_preparsed(p));
+        for (p, file) in missing.into_iter().zip(loaded) {
+            self.files.insert(p.clone(), file.map(Rc::new));
+        }
+    }
+
     /// The file at a canonical path, or None if it cannot be read.
     pub fn get(&mut self, canon: &Path) -> Option<Rc<SourceFile>> {
         if let Some(known) = self.files.get(canon) {
@@ -320,8 +354,10 @@ fn is_racket_macro_module(
         Some("bedrock/package") => {
             package_exports_racket_syntax(&canon, &file, repo_root, sources, visiting)
         }
-        Some("bedrock") => exports_bedrock_syntax(&canon, &file, repo_root, sources, visiting),
-        // Any other `#lang` (`racket`, `racket/*`, `db/vm`, `db/grammar`, `db/*`, `actor`, ...)
+        Some("bedrock" | "db/format" | "db/func" | "db/rewrite" | "actor") => {
+            exports_bedrock_syntax(&canon, &file, repo_root, sources, visiting)
+        }
+        // Other `#lang`s (`racket`, `racket/*`, `db/vm`, `db/grammar`, `db/storage`, ...)
         // can provide syntax transformers (`OP_*`, `with-parsed-*`, etc.)!
         Some(_) => true,
     });

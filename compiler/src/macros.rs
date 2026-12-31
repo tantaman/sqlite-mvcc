@@ -37,6 +37,11 @@ pub enum DefRef {
     Actor(KRef),
     /// Local variable captured at the definition site of a `let-syntax` macro.
     Local(String),
+    /// Built-in `bedrock/std/bytes-sugar` form imported at the macro's definition site,
+    /// carrying definition-site resolutions for any helper functions (`bytes-from-slice`,
+    /// `bytes-empty`, `bytes-len`, `bytes-get`, `bytes-append-slice!`, `bytebuf-append-slice!`)
+    /// emitted during desugaring.
+    BytesSugar(Vec<(String, KRef)>),
 }
 
 #[derive(Clone, Debug)]
@@ -576,8 +581,8 @@ pub fn populate_macro_def_refs(mdef: &mut MacroDef, in_scope_refs: &HashMap<Stri
     }
     mdef.def_refs.clear();
     for sym in free_syms {
-        if !is_kernel_keyword(&sym) {
-            if let Some(dref) = in_scope_refs.get(&sym) {
+        if let Some(dref) = in_scope_refs.get(&sym) {
+            if !is_kernel_keyword(&sym) || matches!(dref, DefRef::BytesSugar(_)) {
                 mdef.def_refs.insert(sym, dref.clone());
             }
         }
@@ -657,7 +662,7 @@ fn collect_match_pattern_syms(
 fn collect_free_template_syms(tmpl: &Template, bound: &HashSet<String>, out: &mut HashSet<String>) {
     match tmpl {
         Template::Sym(s) => {
-            if !bound.contains(s) && !is_kernel_keyword(s) {
+            if !bound.contains(s) && (!is_kernel_keyword(s) || is_bytes_sugar_form(s)) {
                 out.insert(s.clone());
             }
         }
@@ -887,6 +892,9 @@ fn collect_free_template_syms(tmpl: &Template, bound: &HashSet<String>, out: &mu
                 Some("define-fn" | "define-view" | "export-c") if items.len() >= 3 => {
                     let mut inner = bound.clone();
                     if let Template::List(hdr) = &items[1].tmpl {
+                        // Pass 1: bind all type/region variables and parameter names before
+                        // scanning parameter types so dependent slice indices like
+                        // `[s : (Ref (Slice u8 n))] [n : u64]` resolve to the sibling param.
                         let mut i = 1;
                         while i < hdr.len() {
                             match &hdr[i].tmpl {
@@ -908,7 +916,6 @@ fn collect_free_template_syms(tmpl: &Template, bound: &HashSet<String>, out: &mu
                                                     if let Template::Sym(s) = &gl[0].tmpl {
                                                         inner.insert(s.clone());
                                                     }
-                                                    collect_free_template_syms(&gl[2].tmpl, &inner, out);
                                                 }
                                             }
                                         }
@@ -919,6 +926,33 @@ fn collect_free_template_syms(tmpl: &Template, bound: &HashSet<String>, out: &mu
                                     if let Template::Sym(s) = &pl[0].tmpl {
                                         inner.insert(s.clone());
                                     }
+                                    i += 1;
+                                }
+                                _ => {
+                                    i += 1;
+                                }
+                            }
+                        }
+                        // Pass 2: collect free symbols in parameter/ghost types.
+                        let mut i = 1;
+                        while i < hdr.len() {
+                            match &hdr[i].tmpl {
+                                Template::Keyword(k) if k == "forall" || k == "region" => {
+                                    i += 2;
+                                }
+                                Template::Keyword(k) if k == "ghost" => {
+                                    if let Some(Template::List(gs)) = hdr.get(i + 1).map(|x| &x.tmpl) {
+                                        for g in gs {
+                                            if let Template::List(gl) = &g.tmpl {
+                                                if gl.len() == 3 {
+                                                    collect_free_template_syms(&gl[2].tmpl, &inner, out);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    i += 2;
+                                }
+                                Template::List(pl) if pl.len() == 3 => {
                                     collect_free_template_syms(&pl[2].tmpl, &inner, out);
                                     i += 1;
                                 }
@@ -1330,7 +1364,19 @@ impl MacroExpander {
                         loc: use_loc.clone(),
                     });
                 }
-                if hyg.raw_bound.contains(s) || is_kernel_keyword(s) {
+                if hyg.raw_bound.contains(s) {
+                    return Ok(SExpr {
+                        kind: SExprKind::Symbol(s.clone()),
+                        loc: use_loc.clone(),
+                    });
+                }
+                if let Some(dref @ DefRef::BytesSugar(_)) = mdef.def_refs.get(s) {
+                    return Ok(SExpr {
+                        kind: SExprKind::ResolvedSym(s.clone(), dref.clone()),
+                        loc: use_loc.clone(),
+                    });
+                }
+                if is_kernel_keyword(s) {
                     return Ok(SExpr {
                         kind: SExprKind::Symbol(s.clone()),
                         loc: use_loc.clone(),
@@ -3428,6 +3474,86 @@ impl MacroExpander {
                         &hdr[0].tmpl, match_env, hyg, mdef, use_loc, true,
                     )?;
                     let mut out_hdr = vec![fname];
+                    // Pass 1: bind all `#:forall` / `#:region` vars, `#:ghost` param names, and
+                    // value parameter names into `fn_hyg` BEFORE instantiating any parameter types.
+                    // Otherwise dependent slice indices such as `[s : (Ref (Slice u8 n))] [n : u64]`
+                    // leave `n` unrenamed inside `s`'s type while renaming `[n : u64]`.
+                    let mut bound_param_names: HashMap<usize, SExpr> = HashMap::new();
+                    let mut bound_ghost_names: HashMap<(usize, usize), SExpr> = HashMap::new();
+                    let mut i = 1usize;
+                    while i < hdr.len() {
+                        if hdr[i].ellipsis_depth == 0 {
+                            match &hdr[i].tmpl {
+                                Template::Keyword(k)
+                                    if (k == "forall" || k == "region")
+                                        && i + 1 < hdr.len()
+                                        && hdr[i + 1].ellipsis_depth == 0 =>
+                                {
+                                    if let Template::List(vs) = &hdr[i + 1].tmpl {
+                                        for v in vs {
+                                            if let Template::Sym(s) = &v.tmpl {
+                                                fn_hyg.raw_bound.insert(s.clone());
+                                            }
+                                        }
+                                    }
+                                    i += 2;
+                                    continue;
+                                }
+                                Template::Keyword(k)
+                                    if k == "ghost"
+                                        && i + 1 < hdr.len()
+                                        && hdr[i + 1].ellipsis_depth == 0 =>
+                                {
+                                    if let Template::List(gs) = &hdr[i + 1].tmpl {
+                                        for (gi, g) in gs.iter().enumerate() {
+                                            if g.ellipsis_depth == 0 {
+                                                if let Template::List(gl) = &g.tmpl {
+                                                    if gl.len() == 3
+                                                        && gl[0].ellipsis_depth == 0
+                                                        && gl[1].ellipsis_depth == 0
+                                                        && gl[2].ellipsis_depth == 0
+                                                        && matches!(&gl[1].tmpl, Template::Sym(s) if s == ":")
+                                                    {
+                                                        let gn = self.bind_template_var(
+                                                            &gl[0].tmpl,
+                                                            match_env,
+                                                            &mut fn_hyg,
+                                                            mdef,
+                                                            use_loc,
+                                                        )?;
+                                                        bound_ghost_names.insert((i, gi), gn);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        i += 2;
+                                        continue;
+                                    }
+                                }
+                                Template::List(pl)
+                                    if pl.len() == 3
+                                        && pl[0].ellipsis_depth == 0
+                                        && pl[1].ellipsis_depth == 0
+                                        && pl[2].ellipsis_depth == 0
+                                        && matches!(&pl[1].tmpl, Template::Sym(s) if s == ":") =>
+                                {
+                                    let pn = self.bind_template_var(
+                                        &pl[0].tmpl,
+                                        match_env,
+                                        &mut fn_hyg,
+                                        mdef,
+                                        use_loc,
+                                    )?;
+                                    bound_param_names.insert(i, pn);
+                                    i += 1;
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        i += 1;
+                    }
+                    // Pass 2: instantiate parameter and ghost types using the complete `fn_hyg`.
                     let mut i = 1usize;
                     while i < hdr.len() {
                         if hdr[i].ellipsis_depth == 0 {
@@ -3441,13 +3567,6 @@ impl MacroExpander {
                                         kind: SExprKind::Keyword(k.clone()),
                                         loc: use_loc.clone(),
                                     });
-                                    if let Template::List(vs) = &hdr[i + 1].tmpl {
-                                        for v in vs {
-                                            if let Template::Sym(s) = &v.tmpl {
-                                                fn_hyg.raw_bound.insert(s.clone());
-                                            }
-                                        }
-                                    }
                                     out_hdr.push(self.instantiate_template(
                                         &hdr[i + 1].tmpl,
                                         match_env,
@@ -3464,46 +3583,32 @@ impl MacroExpander {
                                         && i + 1 < hdr.len()
                                         && hdr[i + 1].ellipsis_depth == 0 =>
                                 {
-                                    out_hdr.push(SExpr {
-                                        kind: SExprKind::Keyword("ghost".into()),
-                                        loc: use_loc.clone(),
-                                    });
                                     if let Template::List(gs) = &hdr[i + 1].tmpl {
+                                        out_hdr.push(SExpr {
+                                            kind: SExprKind::Keyword("ghost".into()),
+                                            loc: use_loc.clone(),
+                                        });
                                         let mut out_gs = Vec::with_capacity(gs.len());
-                                        for g in gs {
-                                            if g.ellipsis_depth == 0 {
+                                        for (gi, g) in gs.iter().enumerate() {
+                                            if let Some(gn) = bound_ghost_names.remove(&(i, gi)) {
                                                 if let Template::List(gl) = &g.tmpl {
-                                                    if gl.len() == 3
-                                                        && gl[0].ellipsis_depth == 0
-                                                        && gl[1].ellipsis_depth == 0
-                                                        && gl[2].ellipsis_depth == 0
-                                                        && matches!(&gl[1].tmpl, Template::Sym(s) if s == ":")
-                                                    {
-                                                        let gn = self.bind_template_var(
-                                                            &gl[0].tmpl,
-                                                            match_env,
-                                                            &mut fn_hyg,
-                                                            mdef,
-                                                            use_loc,
-                                                        )?;
-                                                        let gty = self.instantiate_template(
-                                                            &gl[2].tmpl,
-                                                            match_env,
-                                                            &fn_hyg,
-                                                            mdef,
-                                                            use_loc,
-                                                            false,
-                                                        )?;
-                                                        out_gs.push(SExpr {
-                                                            kind: SExprKind::List(vec![
-                                                                gn,
-                                                                sym_sexpr(":", use_loc),
-                                                                gty,
-                                                            ]),
-                                                            loc: use_loc.clone(),
-                                                        });
-                                                        continue;
-                                                    }
+                                                    let gty = self.instantiate_template(
+                                                        &gl[2].tmpl,
+                                                        match_env,
+                                                        &fn_hyg,
+                                                        mdef,
+                                                        use_loc,
+                                                        false,
+                                                    )?;
+                                                    out_gs.push(SExpr {
+                                                        kind: SExprKind::List(vec![
+                                                            gn,
+                                                            sym_sexpr(":", use_loc),
+                                                            gty,
+                                                        ]),
+                                                        loc: use_loc.clone(),
+                                                    });
+                                                    continue;
                                                 }
                                             }
                                             self.instantiate_item(
@@ -3532,13 +3637,7 @@ impl MacroExpander {
                                         && pl[2].ellipsis_depth == 0
                                         && matches!(&pl[1].tmpl, Template::Sym(s) if s == ":") =>
                                 {
-                                    let pn = self.bind_template_var(
-                                        &pl[0].tmpl,
-                                        match_env,
-                                        &mut fn_hyg,
-                                        mdef,
-                                        use_loc,
-                                    )?;
+                                    let pn = bound_param_names.remove(&i).unwrap();
                                     let pty = self.instantiate_template(
                                         &pl[2].tmpl,
                                         match_env,
@@ -3762,6 +3861,23 @@ fn sym_sexpr(s: &str, loc: &Loc) -> SExpr {
 
 /// Returns true if `sym` is a built-in Bedrock kernel keyword, type, special form, or primitive
 /// that must never be captured as a definition-site top-level `DefRef`.
+pub fn is_bytes_sugar_form(sym: &str) -> bool {
+    matches!(
+        sym,
+        "bytes-lit"
+            | "bytes-append-lit!"
+            | "bytebuf-append-lit!"
+            | "bytes-eq-lit?"
+            | "bytes-eq-ci-lit?"
+            | "bytes-match"
+            | "bytes-match-ci"
+            | "slice-eq-lit?"
+            | "slice-eq-ci-lit?"
+            | "slice-match"
+            | "slice-match-ci"
+    )
+}
+
 pub fn is_kernel_keyword(sym: &str) -> bool {
     matches!(
         sym,

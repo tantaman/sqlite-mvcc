@@ -3934,7 +3934,7 @@ mod tests {
     fn compile_test_src_to_core(src: &str) -> (CoreProg, DTest, String) {
         use crate::kernel::ast::ObligationOutcome;
         use crate::kernel::lower::{lower_to_core_ir, LowerOptions};
-        use crate::kernel::specialize::specialize_program_with_limits;
+        use crate::kernel::specialize::{specialize_program, SpecSettings};
         use crate::kernel::{check_program_with_root_override, CheckOptions};
 
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3964,16 +3964,19 @@ mod tests {
 
         let clang = crate::target::find_clang().expect("find clang");
         let tgt = crate::target::resolve_target(&clang, None, None).expect("resolve host target");
-        let (spec_prog, _, _, trapped_def) = specialize_program_with_limits(
+        let (spec_prog, _, _, trapped_def) = specialize_program(
             &entry_mp,
             &arts,
-            tgt.pointer_size,
-            false,
-            false,
-            None,
-            5_000_000,
-            None,
-            false,
+            &SpecSettings {
+                pointer_size: tgt.pointer_size,
+                checked: false,
+                unknown_trap: false,
+                proof_cache_dir: None,
+                rlimit: 5_000_000,
+                max_specializations: None,
+                unlimited: false,
+                checking: false,
+            },
         )
         .expect("specialize");
         let mut trapped = Vec::new();

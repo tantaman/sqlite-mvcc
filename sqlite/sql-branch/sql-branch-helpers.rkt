@@ -6,8 +6,7 @@
 ;; Migrated from `sqlite/engine/branch.brk` into safe `#lang bedrock`.
 ;; Only static `.rodata` C-string pointer returns use `unsafe` (`slice-as-ptr`).
 
-(require (for-syntax racket/base)
-         bedrock/unsafe
+(require bedrock/unsafe
          bedrock/std/vec
          bedrock/std/bytes-sugar
          "../common/bytes.rkt"
@@ -33,33 +32,9 @@
          br-ours-row-convergent?
          br-ours-classify-item!)
 
-;; Compile-time NUL-terminated static `.rodata` string literal helper.
-(define-syntax (define-br-cstr stx)
-  (syntax-case stx ()
-    [(_ name str-lit)
-     (let* ([s (syntax-e #'str-lit)]
-            [bs (bytes->list (string->bytes/utf-8 s))]
-            [n (+ (length bs) 1)])
-       (with-syntax ([len n]
-                     [(b ...) bs])
-         #'(define-const name : (Array u8 len) (array-make b ... 0))))]))
-
-(define-br-cstr BR_MSG_NOT_FOUND   "branch or snapshot not found")
-(define-br-cstr BR_MSG_EXISTS      "branch or snapshot already exists")
-(define-br-cstr BR_MSG_CONFLICT    "conflict (branch diverged or currently active)")
-(define-br-cstr BR_MSG_INVALID     "invalid branch or snapshot name")
-(define-br-cstr BR_MSG_CORRUPT     "corrupt branch metadata")
-(define-br-cstr BR_MSG_FAILED      "branch operation failed")
-
-(define-br-cstr BR_KIND_TABLE_ADD    "table_add")
-(define-br-cstr BR_KIND_TABLE_DROP   "table_drop")
-(define-br-cstr BR_KIND_TABLE_SCHEMA "table_schema")
-(define-br-cstr BR_KIND_INDEX_ADD    "index_add")
-(define-br-cstr BR_KIND_INDEX_DROP   "index_drop")
-(define-br-cstr BR_KIND_INSERT       "insert")
-(define-br-cstr BR_KIND_DELETE       "delete")
-(define-br-cstr BR_KIND_UPDATE       "update")
-(define-br-cstr BR_KIND_UNKNOWN      "unknown")
+;; Static `.rodata` NUL-terminated C-string pointer helper.
+(define-syntax-rule (br-cstr-lit str)
+  (let-view ([s (slice-lit str)]) (unsafe (slice-as-ptr s))))
 
 (define-const BR_SQLITE_OK : i32 0)
 (define-const BR_SQLITE_ERROR : i32 1)
@@ -82,24 +57,24 @@
 
 (define-fn (br-rc-to-msg [rc : i32]) -> (Ptr u8)
   (switch rc
-    [-3 (let-view ([s (array-slice BR_MSG_NOT_FOUND)]) (unsafe (slice-as-ptr s)))]
-    [-4 (let-view ([s (array-slice BR_MSG_EXISTS)])    (unsafe (slice-as-ptr s)))]
-    [-2 (let-view ([s (array-slice BR_MSG_CONFLICT)])  (unsafe (slice-as-ptr s)))]
-    [-5 (let-view ([s (array-slice BR_MSG_INVALID)])   (unsafe (slice-as-ptr s)))]
-    [-6 (let-view ([s (array-slice BR_MSG_CORRUPT)])   (unsafe (slice-as-ptr s)))]
-    [else (let-view ([s (array-slice BR_MSG_FAILED)])  (unsafe (slice-as-ptr s)))]))
+    [-3 (br-cstr-lit "branch or snapshot not found\0")]
+    [-4 (br-cstr-lit "branch or snapshot already exists\0")]
+    [-2 (br-cstr-lit "conflict (branch diverged or currently active)\0")]
+    [-5 (br-cstr-lit "invalid branch or snapshot name\0")]
+    [-6 (br-cstr-lit "corrupt branch metadata\0")]
+    [else (br-cstr-lit "branch operation failed\0")]))
 
 (define-fn (br-diff-kind-name [kind : i32]) -> (Ptr u8)
   (switch kind
-    [1 (let-view ([s (array-slice BR_KIND_TABLE_ADD)])    (unsafe (slice-as-ptr s)))]
-    [2 (let-view ([s (array-slice BR_KIND_TABLE_DROP)])   (unsafe (slice-as-ptr s)))]
-    [3 (let-view ([s (array-slice BR_KIND_TABLE_SCHEMA)]) (unsafe (slice-as-ptr s)))]
-    [4 (let-view ([s (array-slice BR_KIND_INDEX_ADD)])    (unsafe (slice-as-ptr s)))]
-    [5 (let-view ([s (array-slice BR_KIND_INDEX_DROP)])   (unsafe (slice-as-ptr s)))]
-    [6 (let-view ([s (array-slice BR_KIND_INSERT)])       (unsafe (slice-as-ptr s)))]
-    [7 (let-view ([s (array-slice BR_KIND_DELETE)])       (unsafe (slice-as-ptr s)))]
-    [8 (let-view ([s (array-slice BR_KIND_UPDATE)])       (unsafe (slice-as-ptr s)))]
-    [else (let-view ([s (array-slice BR_KIND_UNKNOWN)])   (unsafe (slice-as-ptr s)))]))
+    [1 (br-cstr-lit "table_add\0")]
+    [2 (br-cstr-lit "table_drop\0")]
+    [3 (br-cstr-lit "table_schema\0")]
+    [4 (br-cstr-lit "index_add\0")]
+    [5 (br-cstr-lit "index_drop\0")]
+    [6 (br-cstr-lit "insert\0")]
+    [7 (br-cstr-lit "delete\0")]
+    [8 (br-cstr-lit "update\0")]
+    [else (br-cstr-lit "unknown\0")]))
 
 ;; ============================================================================
 ;; JSON Row Builder (`BrJsonBuf`) for `branch_diff` & `branch_merge_preview`

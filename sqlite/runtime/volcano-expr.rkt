@@ -887,11 +887,13 @@
 
 ;; NUMERIC affinity keeps a REAL at either binary64 endpoint. An exact
 ;; primary-key lookup below also accepts the representable lower endpoint.
+;; REAL affinity turns -0.0 into 0.0, as in SQLite, which keeps a whole REAL
+;; as an integer in such a column. Adding 0.0 changes no other value.
 (define-fn (bv-numeric-real [d : f64] [aff : u8]) -> BvCell #:inline always
   (when (and (!= aff 4) (f> d -9223372036854775808.0) (f< d 9223372036854775808.0))
     (let ([i (f64->i64 d)])
       (when (f= (i64->f64 i) d) (return (bv-cell-int i)))))
-  (bv-cell-real d))
+  (bv-cell-real (f+ d 0.0)))
 
 (define-fn (bv-apply-numeric [c : BvCell] [aff : u8]
                              [s : (Ref (Slice u8 n))] [n : u64]) -> BvCell
@@ -3108,7 +3110,7 @@
                        [else
                         (with-view ([sc st -> scratch])
                           (if (bv-cell-is-float-arith? a r1-slab lslab sc r2-slab)
-                              (bv-cell-real (fneg (bv-cell-to-f64 a r1-slab lslab sc r2-slab)))
+                              (bv-cell-real (f- 0.0 (bv-cell-to-f64 a r1-slab lslab sc r2-slab)))
                               (bv-negate-int (bv-cell-to-i64 a r1-slab lslab sc r2-slab))))])])
            (when (< sp1 32) (slice-set! stk sp1 res))
            (set! nsp (bv-sp-inc sp1)))]

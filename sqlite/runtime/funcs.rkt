@@ -1,18 +1,19 @@
-#lang db/func
+#lang bedrock
 
-;; SQLite Standard Library of Scalar & Aggregate Functions (`#lang db/func`).
+;; SQLite Standard Library of Scalar & Aggregate Functions.
 ;;
-;; All deterministic scalar functions and aggregates are annotated with
-;; `#:deterministic`, which is statically enforced by Bedrock's effect checker
+;; All deterministic scalar functions and aggregates have empty `#:effects ()`
+;; and `#:no-suspend`, statically enforced by Bedrock's effect checker
 ;; (forbidding any direct or transitive `Clock` or `Random` effects so they are
 ;; proven safe inside index expressions and generated columns).
 ;;
 ;; Non-deterministic functions (`sql-random`, `sql-unixepoch`) perform the
 ;; algebraic `Random` and `Clock` call effects, enabling deterministic replay in
 ;; tests; real OS effect handlers live exclusively at the top-level runtime
-;; boundary in `sqlite/os-runtime.rkt`.
+;; boundary in `sqlite/runtime/os-runtime.rkt`.
 
-(require bedrock/std/bytes-sugar
+(require bedrock/std/sys
+         bedrock/std/bytes-sugar
          "../common/bytes.rkt"
          "../common/decimal.rkt"
          "../common/sql-builtin-ids.rkt"
@@ -51,7 +52,7 @@
  sql-min2
  sql-max2
  sql-like
- ;; Non-deterministic scalar functions (pure algebraic effects; OS handlers live in `sqlite/os-runtime.rkt`)
+ ;; Non-deterministic scalar functions (pure algebraic effects; OS handlers live in `sqlite/runtime/os-runtime.rkt`)
  sql-random
  sql-unixepoch
  ;; Deterministic aggregate functions (state structs + init/step/final)
@@ -82,7 +83,7 @@
  call-sql-fn-3)
 
 ;; ============================================================================
-;; Strict Numeric Classifiers (Byte-string literals via `bedrock/std/bytes-sugar`)
+;; Strict Numeric Classifiers
 ;; ============================================================================
 
 (define-fn (is-ascii-ws [c : u8]) -> bool
@@ -218,14 +219,13 @@
        (bytes-push! out (trunc u8 (bitor #x80 (bitand c #x3F))))])))
 
 ;; ============================================================================
-;; 1. Deterministic Scalar Functions (`#:deterministic`)
+;; 1. Deterministic Scalar Functions (`#:effects () #:no-suspend`)
 ;; ============================================================================
 
 ;; 1. abs(x): NULL -> NULL, Int -> |x|, Real -> |x|, Text/Blob -> numeric real |x|
-(define-sql-fn (sql-abs [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "abs"
+(define-fn (sql-abs [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (match x
     [(SqlNull) (SqlNull)]
     [(SqlInt v)
@@ -240,10 +240,9 @@
 
 ;; 2. length(x): NULL -> NULL, Text -> characters before the first NUL, Blob -> bytes,
 ;;    Int/Real -> length of the text form
-(define-sql-fn (sql-length [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "length"
+(define-fn (sql-length [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (match x
     [(SqlNull) (SqlNull)]
     [(SqlText s) (SqlInt (zext i64 (bytes-utf8-len s)))]
@@ -253,156 +252,163 @@
        (SqlInt (zext i64 (bytes-len t))))]))
 
 ;; 3. lower(x): NULL -> NULL, ASCII lowercase SqlText
-(define-sql-fn (sql-lower [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "lower"
-  (let ([t (sql-val-to-text x)])
-    (SqlText (bytes-lower t))))
+(define-fn (sql-lower [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (sql-val-is-null x)
+      (SqlNull)
+      (let ([t (sql-val-to-text x)])
+        (SqlText (bytes-lower t)))))
 
 ;; 4. upper(x): NULL -> NULL, ASCII uppercase SqlText
-(define-sql-fn (sql-upper [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "upper"
-  (let ([t (sql-val-to-text x)])
-    (SqlText (bytes-upper t))))
+(define-fn (sql-upper [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (sql-val-is-null x)
+      (SqlNull)
+      (let ([t (sql-val-to-text x)])
+        (SqlText (bytes-upper t)))))
 
 ;; Helper: compute exact SQLite 3-arg substr byte slice over `raw`
 (define-fn (sqlite-substr-bytes [raw : (Ref Bytes)] [start-i : i64] [len-i : i64]) -> Bytes
   (let* ([n (zext i64 (bytes-len raw))]
-         ;; SQLite 1-based start -> 0-based p1 (start=0 maps to -1, start<0 counts from end)
          [p1-init (cond
                     [(< start-i 0) (+ start-i n)]
                     [(> start-i 0) (- start-i 1)]
                     [else -1])]
-         ;; Negative length shifts start left by |len|
          [neg-l (if (< len-i 0)
                     (if (= len-i -9223372036854775808) 9223372036854775807 (- 0 len-i))
                     len-i)]
          [p1 (if (< len-i 0) (- p1-init neg-l) p1-init)]
          [p2 neg-l]
-         ;; Clamp negative start against beginning of string (reducing p2 accordingly)
          [p2-adj (if (< p1 0) (+ p2 p1) p2)]
          [p1-adj (if (< p1 0) 0 p1)])
     (if (or (<= p2-adj 0) (>= p1-adj n))
         (bytes-empty)
         (bytes-substr raw (zext u64 p1-adj) (zext u64 p2-adj)))))
 
-;; 5a. substr(x, start, len): exact SQLite 1-based indexing (negative start, start=0, negative len),
-;;     in bytes for a Blob and in characters otherwise
-(define-sql-fn (sql-substr [x : (Ref SqlVal)] [start : (Ref SqlVal)] [len : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "substr"
-  (let ([s0 (sql-val-to-i64 start)]
-        [l0 (sql-val-to-i64 len)])
-    (match x
-      [(SqlBlob b) (SqlBlob (sqlite-substr-bytes b s0 l0))]
-      [(SqlText s) (SqlText (bytes-utf8-substr s s0 l0 #t))]
-      [_
-       (let ([t (sql-val-to-text x)])
-         (SqlText (bytes-utf8-substr t s0 l0 #t)))])))
+;; 5a. substr(x, start, len)
+(define-fn (sql-substr [x : (Ref SqlVal)] [start : (Ref SqlVal)] [len : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null x) (or (sql-val-is-null start) (sql-val-is-null len)))
+      (SqlNull)
+      (let ([s0 (sql-val-to-i64 start)]
+            [l0 (sql-val-to-i64 len)])
+        (match x
+          [(SqlBlob b) (SqlBlob (sqlite-substr-bytes b s0 l0))]
+          [(SqlText s) (SqlText (bytes-utf8-substr s s0 l0 #t))]
+          [_
+           (let ([t (sql-val-to-text x)])
+             (SqlText (bytes-utf8-substr t s0 l0 #t)))]))))
 
-;; 5b. substr(x, start): 2-argument form (to the end of the string or blob)
-(define-sql-fn (sql-substr2 [x : (Ref SqlVal)] [start : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "substr"
-  (let ([s0 (sql-val-to-i64 start)])
-    (match x
-      [(SqlBlob b)
-       (let* ([n (zext i64 (bytes-len b))]
-              [p1-init (cond [(< s0 0) (+ s0 n)] [(> s0 0) (- s0 1)] [else -1])]
-              [p1 (if (< p1-init 0) 0 p1-init)])
-         (if (>= p1 n)
-             (SqlBlob (bytes-empty))
-             (SqlBlob (bytes-substr b (zext u64 p1) (zext u64 (- n p1))))))]
-      [(SqlText s) (SqlText (bytes-utf8-substr s s0 0 #f))]
-      [_
-       (let ([t (sql-val-to-text x)])
-         (SqlText (bytes-utf8-substr t s0 0 #f)))])))
+;; 5b. substr(x, start): 2-argument form
+(define-fn (sql-substr2 [x : (Ref SqlVal)] [start : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null x) (sql-val-is-null start))
+      (SqlNull)
+      (let ([s0 (sql-val-to-i64 start)])
+        (match x
+          [(SqlBlob b)
+           (let* ([n (zext i64 (bytes-len b))]
+                  [p1-init (cond [(< s0 0) (+ s0 n)] [(> s0 0) (- s0 1)] [else -1])]
+                  [p1 (if (< p1-init 0) 0 p1-init)])
+             (if (>= p1 n)
+                 (SqlBlob (bytes-empty))
+                 (SqlBlob (bytes-substr b (zext u64 p1) (zext u64 (- n p1))))))]
+          [(SqlText s) (SqlText (bytes-utf8-substr s s0 0 #f))]
+          [_
+           (let ([t (sql-val-to-text x)])
+             (SqlText (bytes-utf8-substr t s0 0 #f)))]))))
 
 ;; 6. trim(x, chars), ltrim(x, chars), rtrim(x, chars) + default ASCII space helpers
-(define-sql-fn (sql-trim [x : (Ref SqlVal)] [chars : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "trim"
-  (let ([tx (sql-val-to-text x)]
-        [tc (sql-val-to-text chars)])
-    (SqlText (bytes-trim tx tc))))
+(define-fn (sql-trim [x : (Ref SqlVal)] [chars : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null x) (sql-val-is-null chars))
+      (SqlNull)
+      (let ([tx (sql-val-to-text x)]
+            [tc (sql-val-to-text chars)])
+        (SqlText (bytes-trim tx tc)))))
 
-(define-sql-fn (sql-ltrim [x : (Ref SqlVal)] [chars : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "ltrim"
-  (let ([tx (sql-val-to-text x)]
-        [tc (sql-val-to-text chars)])
-    (SqlText (bytes-ltrim tx tc))))
+(define-fn (sql-ltrim [x : (Ref SqlVal)] [chars : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null x) (sql-val-is-null chars))
+      (SqlNull)
+      (let ([tx (sql-val-to-text x)]
+            [tc (sql-val-to-text chars)])
+        (SqlText (bytes-ltrim tx tc)))))
 
-(define-sql-fn (sql-rtrim [x : (Ref SqlVal)] [chars : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "rtrim"
-  (let ([tx (sql-val-to-text x)]
-        [tc (sql-val-to-text chars)])
-    (SqlText (bytes-rtrim tx tc))))
+(define-fn (sql-rtrim [x : (Ref SqlVal)] [chars : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null x) (sql-val-is-null chars))
+      (SqlNull)
+      (let ([tx (sql-val-to-text x)]
+            [tc (sql-val-to-text chars)])
+        (SqlText (bytes-rtrim tx tc)))))
 
-(define-sql-fn (sql-trim-space [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "trim"
-  (let ([tx (sql-val-to-text x)]
-        [sp (bytes-lit " ")])
-    (SqlText (bytes-trim tx sp))))
+(define-fn (sql-trim-space [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (sql-val-is-null x)
+      (SqlNull)
+      (let ([tx (sql-val-to-text x)]
+            [sp (bytes-lit " ")])
+        (SqlText (bytes-trim tx sp)))))
 
-(define-sql-fn (sql-ltrim-space [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "ltrim"
-  (let ([tx (sql-val-to-text x)]
-        [sp (bytes-lit " ")])
-    (SqlText (bytes-ltrim tx sp))))
+(define-fn (sql-ltrim-space [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (sql-val-is-null x)
+      (SqlNull)
+      (let ([tx (sql-val-to-text x)]
+            [sp (bytes-lit " ")])
+        (SqlText (bytes-ltrim tx sp)))))
 
-(define-sql-fn (sql-rtrim-space [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "rtrim"
-  (let ([tx (sql-val-to-text x)]
-        [sp (bytes-lit " ")])
-    (SqlText (bytes-rtrim tx sp))))
+(define-fn (sql-rtrim-space [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (sql-val-is-null x)
+      (SqlNull)
+      (let ([tx (sql-val-to-text x)]
+            [sp (bytes-lit " ")])
+        (SqlText (bytes-rtrim tx sp)))))
 
-;; 7. replace(s, old, new): NULL propagation via #:strict-null
-(define-sql-fn (sql-replace [s : (Ref SqlVal)] [old : (Ref SqlVal)] [rep : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "replace"
-  (let ([ts (sql-val-to-text s)]
-        [to (sql-val-to-text old)]
-        [tr (sql-val-to-text rep)])
-    (SqlText (bytes-replace ts to tr))))
-
-;; 8. instr(haystack, needle): 1-based position or 0; in bytes when both are Blobs, in
-;;    characters otherwise
-(define-sql-fn (sql-instr [haystack : (Ref SqlVal)] [needle : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "instr"
-  (let ([th (sql-val-to-text haystack)]
-        [tn (sql-val-to-text needle)])
-    (if (and (sql-val-is-blob? haystack) (sql-val-is-blob? needle))
-        (SqlInt (bytes-instr th tn))
-        (SqlInt (bytes-utf8-instr th tn)))))
+;; 7. replace(s, old, new)
+(define-fn (sql-replace [s : (Ref SqlVal)] [old : (Ref SqlVal)] [rep : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null s) (or (sql-val-is-null old) (sql-val-is-null rep)))
+      (SqlNull)
+      (let ([ts (sql-val-to-text s)]
+            [to (sql-val-to-text old)]
+            [tr (sql-val-to-text rep)])
+        (SqlText (bytes-replace ts to tr)))))
 
 (define-fn (sql-val-is-blob? [x : (Ref SqlVal)]) -> bool
   (match x
     [(SqlBlob _) #t]
     [_ #f]))
 
+;; 8. instr(haystack, needle)
+(define-fn (sql-instr [haystack : (Ref SqlVal)] [needle : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null haystack) (sql-val-is-null needle))
+      (SqlNull)
+      (let ([th (sql-val-to-text haystack)]
+            [tn (sql-val-to-text needle)])
+        (if (and (sql-val-is-blob? haystack) (sql-val-is-blob? needle))
+            (SqlInt (bytes-instr th tn))
+            (SqlInt (bytes-utf8-instr th tn))))))
+
 ;; 9. typeof(x): returns "null", "integer", "real", "text", or "blob"
-(define-sql-fn (sql-typeof [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:sqlite-name "typeof"
+(define-fn (sql-typeof [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (match x
     [(SqlNull)   (SqlText (bytes-lit "null"))]
     [(SqlInt _)  (SqlText (bytes-lit "integer"))]
@@ -411,32 +417,30 @@
     [(SqlBlob _) (SqlText (bytes-lit "blob"))]))
 
 ;; 10. ifnull(a, b) / coalesce(a, b) / coalesce(a, b, c)
-(define-sql-fn (sql-ifnull [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:sqlite-name "ifnull"
+(define-fn (sql-ifnull [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (if (sql-val-is-null a)
       (sql-val-clone b)
       (sql-val-clone a)))
 
-(define-sql-fn (sql-coalesce2 [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:sqlite-name "coalesce"
-  (if (sql-val-is-null a)
-      (sql-val-clone b)
-      (sql-val-clone a)))
+(define-fn (sql-coalesce2 [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (sql-ifnull a b))
 
-(define-sql-fn (sql-coalesce3 [a : (Ref SqlVal)] [b : (Ref SqlVal)] [c : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:sqlite-name "coalesce"
+(define-fn (sql-coalesce3 [a : (Ref SqlVal)] [b : (Ref SqlVal)] [c : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (cond
     [(not (sql-val-is-null a)) (sql-val-clone a)]
     [(not (sql-val-is-null b)) (sql-val-clone b)]
     [else                      (sql-val-clone c)]))
 
 ;; 11. nullif(a, b): SqlNull if a == b (or a is NULL), else a
-(define-sql-fn (sql-nullif [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:sqlite-name "nullif"
+(define-fn (sql-nullif [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (cond
     [(sql-val-is-null a) (SqlNull)]
     [(sql-val-is-null b) (sql-val-clone a)]
@@ -444,31 +448,32 @@
     [else                (sql-val-clone a)]))
 
 ;; 12. iif(cond, t, f): t if truthy(cond) else f
-(define-sql-fn (sql-iif [cond-v : (Ref SqlVal)] [t : (Ref SqlVal)] [f : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:sqlite-name "iif"
+(define-fn (sql-iif [cond-v : (Ref SqlVal)] [t : (Ref SqlVal)] [f : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (if (sql-val-truthy? cond-v)
       (sql-val-clone t)
       (sql-val-clone f)))
 
 ;; 13. round(x, digits) & round(x) -> SqlReal (or SqlNull if any arg NULL)
-(define-sql-fn (sql-round [x : (Ref SqlVal)] [digits : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "round"
-  (SqlReal (decimal-round (sql-val-to-f64 x) (sql-val-to-i64 digits))))
+(define-fn (sql-round [x : (Ref SqlVal)] [digits : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null x) (sql-val-is-null digits))
+      (SqlNull)
+      (SqlReal (decimal-round (sql-val-to-f64 x) (sql-val-to-i64 digits)))))
 
-(define-sql-fn (sql-round1 [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "round"
-  (SqlReal (decimal-round (sql-val-to-f64 x) 0)))
+(define-fn (sql-round1 [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (sql-val-is-null x)
+      (SqlNull)
+      (SqlReal (decimal-round (sql-val-to-f64 x) 0))))
 
 ;; 14. sign(x): NULL -> NULL, <0 -> -1, =0 -> 0, >0 -> 1 (non-numeric text -> NULL)
-(define-sql-fn (sql-sign [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "sign"
+(define-fn (sql-sign [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (match x
     [(SqlNull) (SqlNull)]
     [(SqlInt v)
@@ -489,9 +494,9 @@
          (SqlNull))]))
 
 ;; 15. hex(x): uppercase hex encoding of text/blob bytes (SQLite: hex(NULL) -> "")
-(define-sql-fn (sql-hex [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:sqlite-name "hex"
+(define-fn (sql-hex [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (match x
     [(SqlNull)   (SqlText (bytes-empty))]
     [(SqlText s) (SqlText (bytes-hex s))]
@@ -501,101 +506,125 @@
        (SqlText (bytes-hex t)))]))
 
 ;; 16. unicode(x): first UTF-8 codepoint as SqlInt, or SqlNull if empty/NULL
-(define-sql-fn (sql-unicode [x : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "unicode"
-  (let ([t (sql-val-to-text x)])
-    (if (= (bytes-len t) 0)
-        (SqlNull)
-        (SqlInt (utf8-first-codepoint t)))))
+(define-fn (sql-unicode [x : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (sql-val-is-null x)
+      (SqlNull)
+      (let ([t (sql-val-to-text x)])
+        (if (= (bytes-len t) 0)
+            (SqlNull)
+            (SqlInt (utf8-first-codepoint t))))))
 
 ;; 17. char(code): UTF-8 SqlText for codepoint (SQLite: char(NULL) coerces to 0 -> NUL byte)
-(define-sql-fn (sql-char1 [code : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:sqlite-name "char"
+(define-fn (sql-char1 [code : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (let ([out (bytes-with-cap 4)])
     (sql-append-codepoint! out (sql-val-to-i64 code))
     (SqlText out)))
 
-;; 18. scalar min(a, b) and max(a, b): returns NULL if either arg is NULL!
-(define-sql-fn (sql-min2 [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "min"
-  (if (<= (sql-val-cmp a b) 0)
-      (sql-val-clone a)
-      (sql-val-clone b)))
+;; 18. scalar min(a, b) and max(a, b): returns NULL if either arg is NULL
+(define-fn (sql-min2 [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null a) (sql-val-is-null b))
+      (SqlNull)
+      (if (<= (sql-val-cmp a b) 0)
+          (sql-val-clone a)
+          (sql-val-clone b))))
 
-(define-sql-fn (sql-max2 [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "max"
-  (if (>= (sql-val-cmp a b) 0)
-      (sql-val-clone a)
-      (sql-val-clone b)))
+(define-fn (sql-max2 [a : (Ref SqlVal)] [b : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null a) (sql-val-is-null b))
+      (SqlNull)
+      (if (>= (sql-val-cmp a b) 0)
+          (sql-val-clone a)
+          (sql-val-clone b))))
 
 ;; 19. like(pat, str): SQLite arg order (pattern first, string second) -> SqlInt 1/0 or SqlNull
-(define-sql-fn (sql-like [pat : (Ref SqlVal)] [str : (Ref SqlVal)]) -> SqlVal
-  #:deterministic
-  #:strict-null
-  #:sqlite-name "like"
-  (let ([tpat (sql-val-to-text pat)]
-        [tstr (sql-val-to-text str)])
-    (SqlInt (if (bytes-like tstr tpat) 1 0))))
+(define-fn (sql-like [pat : (Ref SqlVal)] [str : (Ref SqlVal)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
+  (if (or (sql-val-is-null pat) (sql-val-is-null str))
+      (SqlNull)
+      (let ([tpat (sql-val-to-text pat)]
+            [tstr (sql-val-to-text str)])
+        (SqlInt (if (bytes-like tstr tpat) 1 0)))))
 
 ;; ============================================================================
 ;; 2. Non-Deterministic Scalar Functions (`Clock` / `Random` Effects)
 ;; ============================================================================
 
 ;; 20. random(): performs algebraic `Random` effect
-(define-sql-fn (sql-random) -> SqlVal
-  #:nondeterministic
-  #:sqlite-name "random"
+(define-fn (sql-random) -> SqlVal
   #:effects (Random)
   (SqlInt (perform Random)))
 
 ;; 21. unixepoch(): performs algebraic `Clock` effect
-(define-sql-fn (sql-unixepoch) -> SqlVal
-  #:nondeterministic
-  #:sqlite-name "unixepoch"
+(define-fn (sql-unixepoch) -> SqlVal
   #:effects (Clock)
   (SqlInt (perform Clock)))
 
 ;; ============================================================================
-;; 3. Deterministic Aggregate Functions (`define-sql-agg ... #:deterministic`)
+;; 3. Deterministic Aggregate Functions
 ;; ============================================================================
 
 ;; 1. count(x): counts non-NULL values -> SqlInt
-(define-sql-agg agg-count
-  #:deterministic
-  #:sqlite-name "count"
-  #:state ([cnt : i64 0])
-  #:step (st [x : (Ref SqlVal)])
+(define-struct agg-count-state #:layout c
+  [cnt : i64])
+
+(define-fn (agg-count-init) -> agg-count-state
+  #:effects ()
+  #:no-suspend
+  (agg-count-state 0))
+
+(define-fn (agg-count-step [st : (Mut agg-count-state)] [x : (Ref SqlVal)]) -> Unit
+  #:effects ()
+  #:no-suspend
   (unless (sql-val-is-null x)
-    (set-field! st cnt (+ (field st cnt) 1)))
-  #:final (st) -> SqlVal
+    (set-field! st cnt (+ (field st cnt) 1))))
+
+(define-fn (agg-count-final [st : (Ref agg-count-state)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (SqlInt (field st cnt)))
 
 ;; 2. count(*): counts all rows -> SqlInt
-(define-sql-agg agg-count-star
-  #:deterministic
-  #:sqlite-name "count"
-  #:state ([cnt : i64 0])
-  #:step (st)
-  (set-field! st cnt (+ (field st cnt) 1))
-  #:final (st) -> SqlVal
+(define-struct agg-count-star-state #:layout c
+  [cnt : i64])
+
+(define-fn (agg-count-star-init) -> agg-count-star-state
+  #:effects ()
+  #:no-suspend
+  (agg-count-star-state 0))
+
+(define-fn (agg-count-star-step [st : (Mut agg-count-star-state)]) -> Unit
+  #:effects ()
+  #:no-suspend
+  (set-field! st cnt (+ (field st cnt) 1)))
+
+(define-fn (agg-count-star-final [st : (Ref agg-count-star-state)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (SqlInt (field st cnt)))
 
 ;; 3. sum(x): skips NULLs; SqlNull if 0 non-NULL rows; SqlInt unless Real seen
-(define-sql-agg agg-sum
-  #:deterministic
-  #:sqlite-name "sum"
-  #:state ([int-sum : i64 0]
-           [real-sum : f64 0.0]
-           [has-val : bool #f]
-           [is-real : bool #f])
-  #:step (st [x : (Ref SqlVal)])
+(define-struct agg-sum-state #:layout c
+  [int-sum  : i64]
+  [real-sum : f64]
+  [has-val  : bool]
+  [is-real  : bool])
+
+(define-fn (agg-sum-init) -> agg-sum-state
+  #:effects ()
+  #:no-suspend
+  (agg-sum-state 0 0.0 #f #f))
+
+(define-fn (agg-sum-step [st : (Mut agg-sum-state)] [x : (Ref SqlVal)]) -> Unit
+  #:effects ()
+  #:no-suspend
   (match x
     [(SqlNull) (void)]
     [(SqlInt v)
@@ -631,8 +660,11 @@
                (set-field! st real-sum (f+ (field st real-sum) rv))
                (begin
                  (set-field! st real-sum (f+ (i64->f64 (field st int-sum)) rv))
-                 (set-field! st is-real #t)))))])
-  #:final (st) -> SqlVal
+                 (set-field! st is-real #t)))))]))
+
+(define-fn (agg-sum-final [st : (Ref agg-sum-state)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (if (not (field st has-val))
       (SqlNull)
       (if (field st is-real)
@@ -640,38 +672,62 @@
           (SqlInt (field st int-sum)))))
 
 ;; 4. total(x): always returns SqlReal (0.0 if 0 non-NULL rows)
-(define-sql-agg agg-total
-  #:deterministic
-  #:sqlite-name "total"
-  #:state ([sum : f64 0.0])
-  #:step (st [x : (Ref SqlVal)])
+(define-struct agg-total-state #:layout c
+  [sum : f64])
+
+(define-fn (agg-total-init) -> agg-total-state
+  #:effects ()
+  #:no-suspend
+  (agg-total-state 0.0))
+
+(define-fn (agg-total-step [st : (Mut agg-total-state)] [x : (Ref SqlVal)]) -> Unit
+  #:effects ()
+  #:no-suspend
   (unless (sql-val-is-null x)
-    (set-field! st sum (f+ (field st sum) (sql-val-to-f64 x))))
-  #:final (st) -> SqlVal
+    (set-field! st sum (f+ (field st sum) (sql-val-to-f64 x)))))
+
+(define-fn (agg-total-final [st : (Ref agg-total-state)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (SqlReal (field st sum)))
 
 ;; 5. avg(x): skips NULLs; SqlNull if 0 non-NULL rows, else SqlReal (sum / cnt)
-(define-sql-agg agg-avg
-  #:deterministic
-  #:sqlite-name "avg"
-  #:state ([sum : f64 0.0]
-           [cnt : i64 0])
-  #:step (st [x : (Ref SqlVal)])
+(define-struct agg-avg-state #:layout c
+  [sum : f64]
+  [cnt : i64])
+
+(define-fn (agg-avg-init) -> agg-avg-state
+  #:effects ()
+  #:no-suspend
+  (agg-avg-state 0.0 0))
+
+(define-fn (agg-avg-step [st : (Mut agg-avg-state)] [x : (Ref SqlVal)]) -> Unit
+  #:effects ()
+  #:no-suspend
   (unless (sql-val-is-null x)
     (set-field! st sum (f+ (field st sum) (sql-val-to-f64 x)))
-    (set-field! st cnt (+ (field st cnt) 1)))
-  #:final (st) -> SqlVal
+    (set-field! st cnt (+ (field st cnt) 1))))
+
+(define-fn (agg-avg-final [st : (Ref agg-avg-state)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (if (= (field st cnt) 0)
       (SqlNull)
       (SqlReal (f/ (field st sum) (i64->f64 (field st cnt))))))
 
 ;; 6. min(x): skips NULLs; uses SQLite total sort order `sql-val-cmp`
-(define-sql-agg agg-min
-  #:deterministic
-  #:sqlite-name "min"
-  #:state ([has-val : bool #f]
-           [best : SqlVal (SqlNull)])
-  #:step (st [x : (Ref SqlVal)])
+(define-struct agg-min-state #:layout c
+  [has-val : bool]
+  [best    : SqlVal])
+
+(define-fn (agg-min-init) -> agg-min-state
+  #:effects ()
+  #:no-suspend
+  (agg-min-state #f (SqlNull)))
+
+(define-fn (agg-min-step [st : (Mut agg-min-state)] [x : (Ref SqlVal)]) -> Unit
+  #:effects ()
+  #:no-suspend
   (unless (sql-val-is-null x)
     (if (not (field st has-val))
         (begin
@@ -680,20 +736,29 @@
         (let ([is-smaller (let-view ([b (field st best)])
                             (< (sql-val-cmp x b) 0))])
           (when is-smaller
-            (set-field! st best (sql-val-clone x))))))
-  #:final (st) -> SqlVal
+            (set-field! st best (sql-val-clone x)))))))
+
+(define-fn (agg-min-final [st : (Ref agg-min-state)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (if (field st has-val)
       (let-view ([b (field st best)])
         (sql-val-clone b))
       (SqlNull)))
 
 ;; 7. max(x): skips NULLs; uses SQLite total sort order `sql-val-cmp`
-(define-sql-agg agg-max
-  #:deterministic
-  #:sqlite-name "max"
-  #:state ([has-val : bool #f]
-           [best : SqlVal (SqlNull)])
-  #:step (st [x : (Ref SqlVal)])
+(define-struct agg-max-state #:layout c
+  [has-val : bool]
+  [best    : SqlVal])
+
+(define-fn (agg-max-init) -> agg-max-state
+  #:effects ()
+  #:no-suspend
+  (agg-max-state #f (SqlNull)))
+
+(define-fn (agg-max-step [st : (Mut agg-max-state)] [x : (Ref SqlVal)]) -> Unit
+  #:effects ()
+  #:no-suspend
   (unless (sql-val-is-null x)
     (if (not (field st has-val))
         (begin
@@ -702,20 +767,31 @@
         (let ([is-larger (let-view ([b (field st best)])
                            (> (sql-val-cmp x b) 0))])
           (when is-larger
-            (set-field! st best (sql-val-clone x))))))
-  #:final (st) -> SqlVal
+            (set-field! st best (sql-val-clone x)))))))
+
+(define-fn (agg-max-final [st : (Ref agg-max-state)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (if (field st has-val)
       (let-view ([b (field st best)])
         (sql-val-clone b))
       (SqlNull)))
 
 ;; 8a. group_concat(x, sep): skips NULLs; joins text reprs with sep (NULL sep -> "")
-(define-sql-agg agg-group-concat
-  #:deterministic
-  #:sqlite-name "group_concat"
-  #:state ([cnt : i64 0]
-           [buf : Bytes (bytes-empty)])
-  #:step (st [x : (Ref SqlVal)] [sep : (Ref SqlVal)])
+(define-struct agg-group-concat-state #:layout c
+  [cnt : i64]
+  [buf : Bytes])
+
+(define-fn (agg-group-concat-init) -> agg-group-concat-state
+  #:effects ()
+  #:no-suspend
+  (agg-group-concat-state 0 (bytes-empty)))
+
+(define-fn (agg-group-concat-step [st : (Mut agg-group-concat-state)]
+                                  [x : (Ref SqlVal)]
+                                  [sep : (Ref SqlVal)]) -> Unit
+  #:effects ()
+  #:no-suspend
   (unless (sql-val-is-null x)
     (when (> (field st cnt) 0)
       (let ([s (sql-val-to-text sep)])
@@ -724,8 +800,11 @@
     (let ([t (sql-val-to-text x)])
       (let-view #:mut ([b (field st buf)])
         (bytes-append! b t)))
-    (set-field! st cnt (+ (field st cnt) 1)))
-  #:final (st) -> SqlVal
+    (set-field! st cnt (+ (field st cnt) 1))))
+
+(define-fn (agg-group-concat-final [st : (Ref agg-group-concat-state)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (if (= (field st cnt) 0)
       (SqlNull)
       (let-view ([b (field st buf)])
@@ -738,12 +817,19 @@
     (agg-group-concat-step st x comma)))
 
 ;; 8b. group_concat(x): 1-argument aggregate with default "," separator
-(define-sql-agg agg-group-concat1
-  #:deterministic
-  #:sqlite-name "group_concat"
-  #:state ([cnt : i64 0]
-           [buf : Bytes (bytes-empty)])
-  #:step (st [x : (Ref SqlVal)])
+(define-struct agg-group-concat1-state #:layout c
+  [cnt : i64]
+  [buf : Bytes])
+
+(define-fn (agg-group-concat1-init) -> agg-group-concat1-state
+  #:effects ()
+  #:no-suspend
+  (agg-group-concat1-state 0 (bytes-empty)))
+
+(define-fn (agg-group-concat1-step [st : (Mut agg-group-concat1-state)]
+                                   [x : (Ref SqlVal)]) -> Unit
+  #:effects ()
+  #:no-suspend
   (unless (sql-val-is-null x)
     (when (> (field st cnt) 0)
       (let ([comma (bytes-lit ",")])
@@ -752,8 +838,11 @@
     (let ([t (sql-val-to-text x)])
       (let-view #:mut ([b (field st buf)])
         (bytes-append! b t)))
-    (set-field! st cnt (+ (field st cnt) 1)))
-  #:final (st) -> SqlVal
+    (set-field! st cnt (+ (field st cnt) 1))))
+
+(define-fn (agg-group-concat1-final [st : (Ref agg-group-concat1-state)]) -> SqlVal
+  #:effects ()
+  #:no-suspend
   (if (= (field st cnt) 0)
       (SqlNull)
       (let-view ([b (field st buf)])
@@ -761,7 +850,6 @@
 
 ;; ============================================================================
 ;; 4. Compiled Function IDs & Native Dispatchers (for VM & Planner)
-;;    (FN_*/AGG_* IDs and name lookups live in `sqlite/common/sql-builtin-ids.rkt`.)
 ;; ============================================================================
 
 ;; 0-argument compiled dispatcher

@@ -89,6 +89,60 @@ int32_t mvcc_exec_lane_exec(const uint8_t *req_ptr, size_t req_len,
     return write_not_implemented(out_ptr, out_len);
 }
 
+int32_t mvcc_exec_lane_ivm_step(const uint8_t *req_ptr, size_t req_len,
+                                int32_t readonly_token,
+                                const ExecLaneIvmVtable *vtable,
+                                void *ivm_ctx,
+                                uint8_t **out_ptr, size_t *out_len) {
+    (void)req_ptr;
+    (void)req_len;
+    (void)readonly_token;
+    (void)vtable;
+    (void)ivm_ctx;
+    return write_not_implemented(out_ptr, out_len);
+}
+
+int32_t mvcc_exec_lane_ivm_sub_register(const uint8_t *req_ptr, size_t req_len,
+                                        int32_t readonly_token,
+                                        const ExecLaneIvmVtable *vtable,
+                                        void *ivm_ctx,
+                                        uint8_t **out_ptr, size_t *out_len) {
+    (void)req_ptr;
+    (void)req_len;
+    (void)readonly_token;
+    (void)vtable;
+    (void)ivm_ctx;
+    return write_not_implemented(out_ptr, out_len);
+}
+
+int32_t mvcc_exec_lane_ivm_sub_ready(const uint8_t *sub_id_ptr, size_t sub_id_len) {
+    (void)sub_id_ptr;
+    (void)sub_id_len;
+    return -1;
+}
+
+int32_t mvcc_exec_lane_ivm_sub_poll(const uint8_t *sub_id_ptr, size_t sub_id_len,
+                                    uint8_t **out_ptr, size_t *out_len) {
+    (void)sub_id_ptr;
+    (void)sub_id_len;
+    return write_not_implemented(out_ptr, out_len);
+}
+
+int32_t mvcc_exec_lane_ivm_sub_remove(const uint8_t *sub_id_ptr, size_t sub_id_len,
+                                      uint8_t **out_ptr, size_t *out_len) {
+    (void)sub_id_ptr;
+    (void)sub_id_len;
+    return write_not_implemented(out_ptr, out_len);
+}
+
+void mvcc_exec_lane_set_ivm_sub_idle_ttl_ms(int64_t ttl_ms) {
+    (void)ttl_ms;
+}
+
+void mvcc_exec_lane_evict_engine(uint64_t engine_id) {
+    (void)engine_id;
+}
+
 void mvcc_exec_lane_free_buf(uint8_t *ptr, size_t len) {
     (void)len;
     free(ptr);

@@ -101,7 +101,17 @@
          cow-catalog-decode
          CowFreedPage
          cow-freelist-encode
-         cow-freelist-decode)
+         cow-freelist-decode
+         COW_FREELIST_V2_MAGIC
+         COW_FREELIST_V2_ROOT_CAP
+         COW_FREELIST_V2_BLOCK_CAP
+         CowFreelistV2Root
+         CowFreelistV2Block
+         cow-freelist-is-v2?
+         cow-freelist-v2-encode-root
+         cow-freelist-v2-decode-root
+         cow-freelist-v2-encode-block-range
+         cow-freelist-v2-decode-block)
 
 ;; ============================================================================
 ;; Constants
@@ -1534,19 +1544,29 @@
   [pid        : u64]
   [retired-at : u64])
 
-(define-fn (encode-freelist-entries! [out : (Mut Bytes)] [entries : (Ref (Vec CowFreedPage))]) -> Unit
+(define-fn (encode-freelist-entries-range! [out : (Mut Bytes)]
+                                           [entries : (Ref (Vec CowFreedPage))]
+                                           [start : u64]
+                                           [end : u64]) -> Unit
   (let ([rec (array-repeat (trunc u8 0) 16)])
     (vec-with-slice
       entries
       (lambda ([s : (Ref (Slice CowFreedPage n))] [n : u64])
-        (for-index ([i n])
-          (let-view ([e (slice-at s i)])
-            (let-view #:mut ([ms (array-slice rec)])
-              (store-be! u64 ms 0 (field e pid))
-              (store-be! u64 ms 8 (field e retired-at)))
-            (let-view ([rs (array-slice rec)])
-              (bytes-append-slice! out rs 16))))
-        (void)))))
+        (let* ([hi (if (<= end n) end n)]
+               [lo (if (<= start hi) start hi)])
+          (loop ([i : u64 lo]) #:invariant (<= i hi)
+            (when (< i hi)
+              (let-view ([e (slice-at s i)])
+                (let-view #:mut ([ms (array-slice rec)])
+                  (store-be! u64 ms 0 (field e pid))
+                  (store-be! u64 ms 8 (field e retired-at)))
+                (let-view ([rs (array-slice rec)])
+                  (bytes-append-slice! out rs 16)))
+              (recur (+ i 1))))
+          (void))))))
+
+(define-fn (encode-freelist-entries! [out : (Mut Bytes)] [entries : (Ref (Vec CowFreedPage))]) -> Unit
+  (encode-freelist-entries-range! out entries 0 (vec-len entries)))
 
 ;; Layout:
 ;;   [count : u32 BE]
@@ -1581,3 +1601,214 @@
     buf
     (lambda ([s : (Ref (Slice u8 n))] [n : u64])
       (cow-freelist-decode-slice s n))))
+
+;; ============================================================================
+;; V2 Chunked Persistent-Queue Freelist Codec (Local-File O(1) Commits)
+;; ============================================================================
+;;
+;; Stored inside standard `COW_PT_FREELIST` (6) single-frame pages (<= 4060 B).
+;; Distinguished from legacy flat freelist chains & object-store segment lists
+;; by the leading sentinel u32 `#xFFFFFFFF` (impossible as a legacy entry count).
+;;
+;; V2 Root (60 + count*16 bytes, count <= 250 -> <= 4060 <= 4064 bytes):
+;;   [0..3]   magic           = #xFFFFFFFF (u32 BE)
+;;   [4..5]   version         = 1          (u16 BE)
+;;   [6..7]   kind            = 1 (ROOT)   (u16 BE)
+;;   [8..15]  front-pid       (u64 BE, oldest-first sealed block chain or 0)
+;;   [16..23] front-txid      (u64 BE)
+;;   [24..31] front-chain-min (u64 BE, min retired-at across entire front chain)
+;;   [32..39] back-pid        (u64 BE, newest-first sealed block chain or 0)
+;;   [40..47] back-txid       (u64 BE)
+;;   [48..55] back-chain-min  (u64 BE, min retired-at across entire back chain)
+;;   [56..57] count           (u16 BE, 0..250)
+;;   [58..59] reserved        = 0 (u16 BE)
+;;   [60..]   entries[0..count-1]: [pid : u64 BE][retired-at : u64 BE]
+;;
+;; V2 Block (44 + count*16 bytes, 1 <= count <= 251 -> <= 4060 <= 4064 bytes):
+;;   [0..3]   magic          = #xFFFFFFFF (u32 BE)
+;;   [4..5]   version        = 1          (u16 BE)
+;;   [6..7]   kind           = 2 (BLOCK)  (u16 BE)
+;;   [8..15]  next-pid       (u64 BE, next sealed block or 0)
+;;   [16..23] next-txid      (u64 BE)
+;;   [24..31] chain-min      (u64 BE, min retired-at across this block + tail)
+;;   [32..39] next-chain-min (u64 BE, chain-min of next block or 0)
+;;   [40..41] count          (u16 BE, 1..251)
+;;   [42..43] reserved       = 0 (u16 BE)
+;;   [44..]   entries[0..count-1]: [pid : u64 BE][retired-at : u64 BE]
+
+(define-fn (COW_FREELIST_V2_MAGIC) -> u32
+  #:ensures (= result #xFFFFFFFF)
+  #xFFFFFFFF)
+
+(define-fn (COW_FREELIST_V2_VERSION) -> u16
+  #:ensures (= result 1)
+  1)
+
+(define-fn (COW_FREELIST_V2_KIND_ROOT) -> u16
+  #:ensures (= result 1)
+  1)
+
+(define-fn (COW_FREELIST_V2_KIND_BLOCK) -> u16
+  #:ensures (= result 2)
+  2)
+
+(define-fn (COW_FREELIST_V2_ROOT_CAP) -> u64
+  #:ensures (= result 250)
+  250)
+
+(define-fn (COW_FREELIST_V2_BLOCK_CAP) -> u64
+  #:ensures (= result 251)
+  251)
+
+(define-struct CowFreelistV2Root #:layout c
+  [front-pid       : u64]
+  [front-txid      : u64]
+  [front-chain-min : u64]
+  [back-pid        : u64]
+  [back-txid       : u64]
+  [back-chain-min  : u64]
+  [entries         : (Vec CowFreedPage)])
+
+(define-struct CowFreelistV2Block #:layout c
+  [next-pid       : u64]
+  [next-txid      : u64]
+  [chain-min      : u64]
+  [next-chain-min : u64]
+  [entries        : (Vec CowFreedPage)])
+
+(define-fn (cow-freelist-is-v2? [buf : (Ref Bytes)]) -> bool
+  (bytes-with-slice #:types (bool) buf
+    (lambda ([s : (Ref (Slice u8 n))] [n : u64])
+      (and (>= n 8)
+           (= (load-be u32 s 0) (COW_FREELIST_V2_MAGIC))))))
+
+(define-fn (cow-freelist-v2-encode-root [front-pid : u64]
+                                        [front-txid : u64]
+                                        [front-chain-min : u64]
+                                        [back-pid : u64]
+                                        [back-txid : u64]
+                                        [back-chain-min : u64]
+                                        [entries : (Ref (Vec CowFreedPage))]) -> Bytes
+  (let* ([cnt0 (vec-len entries)]
+         [cnt  (if (<= cnt0 (COW_FREELIST_V2_ROOT_CAP)) cnt0 (COW_FREELIST_V2_ROOT_CAP))]
+         [out  (bytes-with-cap (+ 60 (* cnt 16)))])
+    (bytes-push-u32-be! out (COW_FREELIST_V2_MAGIC))
+    (bytes-push-u16-be! out (COW_FREELIST_V2_VERSION))
+    (bytes-push-u16-be! out (COW_FREELIST_V2_KIND_ROOT))
+    (bytes-push-u64-be! out front-pid)
+    (bytes-push-u64-be! out front-txid)
+    (bytes-push-u64-be! out front-chain-min)
+    (bytes-push-u64-be! out back-pid)
+    (bytes-push-u64-be! out back-txid)
+    (bytes-push-u64-be! out back-chain-min)
+    (bytes-push-u16-be! out (trunc u16 cnt))
+    (bytes-push-u16-be! out (trunc u16 0))
+    (encode-freelist-entries-range! out entries 0 cnt)
+    out))
+
+(define-fn (cow-freelist-v2-decode-root-slice [buf : (Ref (Slice u8 n))] [n : u64]) -> CowFreelistV2Root
+  #:effects (Corrupt)
+  (let ([cur (CowCursor 0)])
+    (let* ([magic (read-u32-be buf n cur)]
+           [ver   (read-u16-be buf n cur)]
+           [kind  (read-u16-be buf n cur)])
+      (when (or (!= magic (COW_FREELIST_V2_MAGIC))
+                (!= ver (COW_FREELIST_V2_VERSION))
+                (!= kind (COW_FREELIST_V2_KIND_ROOT)))
+        (perform Corrupt))
+      (let* ([fpid (read-u64-be buf n cur)]
+             [ftx  (read-u64-be buf n cur)]
+             [fmin (read-u64-be buf n cur)]
+             [bpid (read-u64-be buf n cur)]
+             [btx  (read-u64-be buf n cur)]
+             [bmin (read-u64-be buf n cur)]
+             [cnt  (zext u64 (read-u16-be buf n cur))]
+             [resv (read-u16-be buf n cur)]
+             [p    (field cur pos)]
+             [rem  (if (<= p n) (- n p) 0)])
+        (when (or (!= resv (trunc u16 0))
+                  (> cnt (COW_FREELIST_V2_ROOT_CAP))
+                  (> cnt (/ rem 16))
+                  (!= (* cnt 16) rem))
+          (perform Corrupt))
+        (let ([out : (Vec CowFreedPage) (vec-with-cap cnt)])
+          (for-index ([_i cnt])
+            (let ([pid (read-u64-be buf n cur)]
+                  [ret (read-u64-be buf n cur)])
+              (vec-push! out (CowFreedPage pid ret))))
+          (when (!= (field cur pos) n)
+            (perform Corrupt))
+          (CowFreelistV2Root fpid ftx fmin bpid btx bmin out))))))
+
+(define-fn (cow-freelist-v2-decode-root [buf : (Ref Bytes)]) -> CowFreelistV2Root
+  #:effects (Corrupt)
+  (bytes-with-slice
+    buf
+    (lambda ([s : (Ref (Slice u8 n))] [n : u64])
+      (cow-freelist-v2-decode-root-slice s n))))
+
+(define-fn (cow-freelist-v2-encode-block-range [next-pid : u64]
+                                               [next-txid : u64]
+                                               [chain-min : u64]
+                                               [next-chain-min : u64]
+                                               [entries : (Ref (Vec CowFreedPage))]
+                                               [start : u64]
+                                               [end : u64]) -> Bytes
+  (let* ([vlen (vec-len entries)]
+         [hi0  (if (<= end vlen) end vlen)]
+         [lo   (if (<= start hi0) start hi0)]
+         [cnt0 (- hi0 lo)]
+         [cnt  (if (<= cnt0 (COW_FREELIST_V2_BLOCK_CAP)) cnt0 (COW_FREELIST_V2_BLOCK_CAP))]
+         [hi   (+ lo cnt)]
+         [out  (bytes-with-cap (+ 44 (* cnt 16)))])
+    (bytes-push-u32-be! out (COW_FREELIST_V2_MAGIC))
+    (bytes-push-u16-be! out (COW_FREELIST_V2_VERSION))
+    (bytes-push-u16-be! out (COW_FREELIST_V2_KIND_BLOCK))
+    (bytes-push-u64-be! out next-pid)
+    (bytes-push-u64-be! out next-txid)
+    (bytes-push-u64-be! out chain-min)
+    (bytes-push-u64-be! out next-chain-min)
+    (bytes-push-u16-be! out (trunc u16 cnt))
+    (bytes-push-u16-be! out (trunc u16 0))
+    (encode-freelist-entries-range! out entries lo hi)
+    out))
+
+(define-fn (cow-freelist-v2-decode-block-slice [buf : (Ref (Slice u8 n))] [n : u64]) -> CowFreelistV2Block
+  #:effects (Corrupt)
+  (let ([cur (CowCursor 0)])
+    (let* ([magic (read-u32-be buf n cur)]
+           [ver   (read-u16-be buf n cur)]
+           [kind  (read-u16-be buf n cur)])
+      (when (or (!= magic (COW_FREELIST_V2_MAGIC))
+                (!= ver (COW_FREELIST_V2_VERSION))
+                (!= kind (COW_FREELIST_V2_KIND_BLOCK)))
+        (perform Corrupt))
+      (let* ([npid (read-u64-be buf n cur)]
+             [ntx  (read-u64-be buf n cur)]
+             [cmin (read-u64-be buf n cur)]
+             [nmin (read-u64-be buf n cur)]
+             [cnt  (zext u64 (read-u16-be buf n cur))]
+             [resv (read-u16-be buf n cur)]
+             [p    (field cur pos)]
+             [rem  (if (<= p n) (- n p) 0)])
+        (when (or (!= resv (trunc u16 0))
+                  (= cnt 0)
+                  (> cnt (COW_FREELIST_V2_BLOCK_CAP))
+                  (> cnt (/ rem 16))
+                  (!= (* cnt 16) rem))
+          (perform Corrupt))
+        (let ([out : (Vec CowFreedPage) (vec-with-cap cnt)])
+          (for-index ([_i cnt])
+            (let ([pid (read-u64-be buf n cur)]
+                  [ret (read-u64-be buf n cur)])
+              (vec-push! out (CowFreedPage pid ret))))
+          (when (!= (field cur pos) n)
+            (perform Corrupt))
+          (CowFreelistV2Block npid ntx cmin nmin out))))))
+
+(define-fn (cow-freelist-v2-decode-block [buf : (Ref Bytes)]) -> CowFreelistV2Block
+  #:effects (Corrupt)
+  (bytes-with-slice
+    buf
+    (lambda ([s : (Ref (Slice u8 n))] [n : u64])
+      (cow-freelist-v2-decode-block-slice s n))))

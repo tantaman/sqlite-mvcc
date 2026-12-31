@@ -48,6 +48,11 @@
          ROUTE_DB_SYNC
          ROUTE_DB_SWEEP
          ROUTE_DB_EXEC
+         ROUTE_DB_IVM_STEP
+         ROUTE_IVM_EVENTS
+         ROUTE_DB_IVM_SUBS
+         ROUTE_IVM_SUB_POLL
+         ROUTE_IVM_SUB_DELETE
          ROUTE_BRANCH_LIST
          ROUTE_BRANCH_CREATE
          ROUTE_BRANCH_DELETE
@@ -120,11 +125,16 @@
 (define-const ROUTE_DB_SYNC            : i32 24)
 (define-const ROUTE_DB_SWEEP           : i32 25)
 (define-const ROUTE_DB_EXEC            : i32 26)
+(define-const ROUTE_DB_IVM_STEP        : i32 27)
+(define-const ROUTE_IVM_EVENTS         : i32 28)
+(define-const ROUTE_DB_IVM_SUBS        : i32 29)
 (define-const ROUTE_BRANCH_LIST        : i32 30)
 (define-const ROUTE_BRANCH_CREATE      : i32 31)
 (define-const ROUTE_BRANCH_DELETE      : i32 32)
 (define-const ROUTE_BRANCH_PROMOTE     : i32 33)
 (define-const ROUTE_BRANCH_RESET       : i32 34)
+(define-const ROUTE_IVM_SUB_POLL       : i32 35)
+(define-const ROUTE_IVM_SUB_DELETE     : i32 36)
 (define-const ROUTE_SNAP_LIST          : i32 40)
 (define-const ROUTE_SNAP_CREATE        : i32 41)
 (define-const ROUTE_SNAP_DELETE        : i32 42)
@@ -748,13 +758,15 @@
   [pad                : i32]
   [grace-ms           : i64]
   [member-id          : u64]   ;; positive node_id for DELETE /v1/cluster/members/{id}
+  [ivm-after          : u64]   ;; GET /v1/ivm/events?after=<seq>
+  [ivm-wait-ms        : u64]   ;; GET /v1/ivm/events?wait_ms=<ms>
   [db-name            : Bytes]
   [ref-name           : Bytes] ;; branch or snapshot from query or path
   [from-name          : Bytes]
   [to-name            : Bytes])
 
 (define-fn (route-empty [rid : i32]) -> DaemonRoute
-  (DaemonRoute rid 0 0 0 0 0 0 0 -1 0
+  (DaemonRoute rid 0 0 0 0 0 0 0 -1 0 0 0
                (bytes-empty) (bytes-empty) (bytes-empty) (bytes-empty)))
 
 ;; Split path segment starting at `pos` up to next `/` or `end`.
@@ -848,6 +860,14 @@
                (unless (parse-i64-bytes dec gv) (return #f))
                (set-field! r has-grace-ms 1)
                (set-field! r grace-ms gv))]
+            [(sub-eq-exact target p0 klen (bytes-lit #"after"))
+             (var [av : u64 0])
+             (unless (parse-u64-sub target voff vlen av) (return #f))
+             (set-field! r ivm-after av)]
+            [(sub-eq-exact target p0 klen (bytes-lit #"wait_ms"))
+             (var [wv : u64 0])
+             (unless (parse-u64-sub target voff vlen wv) (return #f))
+             (set-field! r ivm-wait-ms wv)]
             [(sub-eq-exact target p0 klen (bytes-lit #"role"))
              (let ([dec (url-decode-sub target voff vlen)])
                (cond
@@ -908,6 +928,32 @@
           [(sub-eq-exact target 0 pe (bytes-lit #"/v1/cluster/members"))
            (set-field! r route-id
              (if (= method HTTP_METHOD_POST) ROUTE_CLUSTER_MEMBERS ROUTE_METHOD_NOT_ALLOWED))
+           (return r)]
+          [(sub-eq-exact target 0 pe (bytes-lit #"/v1/ivm/events"))
+           (set-field! r route-id
+             (if (= method HTTP_METHOD_GET) ROUTE_IVM_EVENTS ROUTE_METHOD_NOT_ALLOWED))
+           (return r)]
+          [(and (> pe 13) (sub-eq-exact target 0 13 (bytes-lit #"/v1/ivm/subs/")))
+           (let* ([id-end (next-slash target 13 pe)]
+                  [id-dec (url-decode-sub target 13 (- id-end 13))])
+             (if (not (valid-ref-name-bytes? id-dec))
+                 (set-field! r route-id ROUTE_BAD_REQUEST)
+                 (begin
+                   (let-view #:mut ([rn (field r ref-name)])
+                     (bytes-clear! rn)
+                     (bytes-append! rn id-dec))
+                   (if (= id-end pe)
+                       (set-field! r route-id
+                         (if (= method HTTP_METHOD_DELETE)
+                             ROUTE_IVM_SUB_DELETE ROUTE_METHOD_NOT_ALLOWED))
+                       (let* ([s2-start (+ id-end 1)]
+                              [s2-end (next-slash target s2-start pe)]
+                              [s2-len (- s2-end s2-start)])
+                         (if (and (= s2-end pe) (sub-eq-exact target s2-start s2-len (bytes-lit #"poll")))
+                             (set-field! r route-id
+                               (if (= method HTTP_METHOD_GET)
+                                   ROUTE_IVM_SUB_POLL ROUTE_METHOD_NOT_ALLOWED))
+                             (set-field! r route-id ROUTE_NOT_FOUND)))))))
            (return r)]
           [(sub-eq-exact target 0 pe (bytes-lit #"/v1/manifests"))
            (set-field! r route-id
@@ -1044,6 +1090,17 @@
                               (if (= method HTTP_METHOD_DELETE)
                                   ROUTE_SNAP_DELETE ROUTE_METHOD_NOT_ALLOWED))
                             (set-field! r route-id ROUTE_NOT_FOUND))]
+                       [(sub-eq-exact target s2-start s2-len (bytes-lit #"ivm"))
+                        (cond
+                          [(and (= s3-end pe) (bytes-eq name-dec (bytes-lit #"step")))
+                           (set-field! r route-id
+                             (if (= method HTTP_METHOD_POST)
+                                 ROUTE_DB_IVM_STEP ROUTE_METHOD_NOT_ALLOWED))]
+                          [(and (= s3-end pe) (bytes-eq name-dec (bytes-lit #"subs")))
+                           (set-field! r route-id
+                             (if (= method HTTP_METHOD_POST)
+                                 ROUTE_DB_IVM_SUBS ROUTE_METHOD_NOT_ALLOWED))]
+                          [else (set-field! r route-id ROUTE_NOT_FOUND)])]
                        [else (set-field! r route-id ROUTE_NOT_FOUND)]))))
              (return r))]
           [else (return r)])))))

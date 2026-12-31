@@ -67,12 +67,10 @@
 (define-fn (atok-span [ts : (Ref (Slice AlterTok nt))] [nt : u64] [i : u64]) -> AstSpan #:inline always
   (if (< i nt) (field (slice-ref ts i) span) (span-null)))
 
-(define-syntax (atok-is-ident-lit? stx)
-  (syntax-case stx ()
-    [(_ sql slen slab ts nt i str)
-     #'(and (< i nt)
-            (= (atok-kind ts nt i) TOK_IDENT)
-            (span-ci-eq-lit? sql slen slab (atok-span ts nt i) str))]))
+(define-syntax-rule (atok-is-ident-lit? sql slen slab ts nt i str)
+  (and (< i nt)
+       (= (atok-kind ts nt i) TOK_IDENT)
+       (span-ci-eq-lit? sql slen slab (atok-span ts nt i) str)))
 
 (define-fn (atok-ci-eq-bytes? [sql : (Ref (Slice u8 slen))] [slen : u64] [slab : (Ref Bytes)]
                               [ts : (Ref (Slice AlterTok nt))] [nt : u64] [i : u64]

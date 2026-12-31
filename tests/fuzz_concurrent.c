@@ -5010,6 +5010,378 @@ static int scenario10_chained_power_loss_concurrent(void) {
 }
 
 /* =========================================================================
+ * Scenario 11: Concurrent Pinned-Root MVCC Diff & Shadow IVM Reader Fuzzing
+ * ========================================================================= */
+
+typedef struct {
+    db_engine   *eng;
+    int          tid;
+    int          is_ivm_reader;
+    _Atomic int *stop;
+    uint64_t     seed;
+    uint64_t     commits;
+    uint64_t     conflicts;
+    uint64_t     ivm_steps;
+    uint64_t     diff_entries;
+    uint64_t     errors;
+    char         first_err[256];
+} S11ThreadArg;
+
+typedef struct {
+    int64_t *shadow_bal;
+    int64_t *shadow_ver;
+    uint64_t entries;
+    int      decode_err;
+} S11DiffAcc;
+
+static size_t s11_read_varint(const uint8_t *buf, size_t len, uint64_t *out) {
+    if (len == 0) return 0;
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8 && i < len; i++) {
+        uint8_t b = buf[i];
+        v = (v << 7) | (uint64_t)(b & 0x7fu);
+        if ((b & 0x80u) == 0) { *out = v; return i + 1; }
+    }
+    if (len < 9) return 0;
+    *out = (v << 8) | (uint64_t)buf[8];
+    return 9;
+}
+
+static bool s11_decode_i64_col(const uint8_t *buf, size_t len, size_t *bpos, uint64_t st, int64_t *out) {
+    if (st == 0) { *out = 0; return true; }
+    if (st == 8) { *out = 0; return true; }
+    if (st == 9) { *out = 1; return true; }
+    if (st == 1 && *bpos + 1 <= len) { *out = (int64_t)(int8_t)buf[(*bpos)++]; return true; }
+    if (st == 2 && *bpos + 2 <= len) {
+        uint16_t u = ((uint16_t)buf[*bpos] << 8) | (uint16_t)buf[*bpos + 1];
+        *bpos += 2; *out = (int64_t)(int16_t)u; return true;
+    }
+    if (st == 3 && *bpos + 3 <= len) {
+        uint32_t u = ((uint32_t)buf[*bpos] << 16) | ((uint32_t)buf[*bpos + 1] << 8) | (uint32_t)buf[*bpos + 2];
+        if (u & 0x800000u) u |= 0xFF000000u;
+        *bpos += 3; *out = (int64_t)(int32_t)u; return true;
+    }
+    if (st == 4 && *bpos + 4 <= len) {
+        uint32_t u = ((uint32_t)buf[*bpos] << 24) | ((uint32_t)buf[*bpos + 1] << 16) |
+                     ((uint32_t)buf[*bpos + 2] << 8) | (uint32_t)buf[*bpos + 3];
+        *bpos += 4; *out = (int64_t)(int32_t)u; return true;
+    }
+    if (st == 5 && *bpos + 6 <= len) {
+        uint64_t u = ((uint64_t)buf[*bpos] << 40) | ((uint64_t)buf[*bpos + 1] << 32) |
+                     ((uint64_t)buf[*bpos + 2] << 24) | ((uint64_t)buf[*bpos + 3] << 16) |
+                     ((uint64_t)buf[*bpos + 4] << 8) | (uint64_t)buf[*bpos + 5];
+        if (u & (1ULL << 47)) u |= 0xFFFF000000000000ULL;
+        *bpos += 6; *out = (int64_t)u; return true;
+    }
+    if (st == 6 && *bpos + 8 <= len) {
+        uint64_t u = 0;
+        for (int k = 0; k < 8; k++) u = (u << 8) | (uint64_t)buf[(*bpos)++];
+        *out = (int64_t)u; return true;
+    }
+    return false;
+}
+
+static int s11_diff_cb(void *ud, const db_diff_entry *e) {
+    S11DiffAcc *acc = (S11DiffAcc *)ud;
+    if (!e || !e->name) return 0;
+    if (e->kind != DB_DIFF_ROW_INSERT && e->kind != DB_DIFF_ROW_DELETE && e->kind != DB_DIFF_ROW_UPDATE) return 0;
+    acc->entries++;
+    if (strcmp(e->name, "accounts") != 0) return 0;
+    if (e->rowid < 1 || e->rowid > N_ACCTS) { acc->decode_err++; return 0; }
+    if (e->kind == DB_DIFF_ROW_DELETE) {
+        acc->shadow_bal[e->rowid - 1] = 0;
+        acc->shadow_ver[e->rowid - 1] = 0;
+        return 0;
+    }
+    if (!e->new_bytes || e->new_len == 0) { acc->decode_err++; return 0; }
+    uint64_t hlen = 0;
+    size_t hpos = s11_read_varint(e->new_bytes, e->new_len, &hlen);
+    if (hpos == 0 || hlen < hpos || hlen > e->new_len) { acc->decode_err++; return 0; }
+    uint64_t st[8];
+    int nst = 0;
+    while (hpos < (size_t)hlen && nst < 8) {
+        size_t n = s11_read_varint(e->new_bytes + hpos, (size_t)hlen - hpos, &st[nst]);
+        if (n == 0) { acc->decode_err++; return 0; }
+        hpos += n;
+        nst++;
+    }
+    if (nst < 4) { acc->decode_err++; return 0; }
+    /* accounts(id, grp, bal, ver, tag, payload) */
+    size_t bpos = (size_t)hlen;
+    int64_t c0 = 0, c1 = 0, bal = 0, ver = 0;
+    if (!s11_decode_i64_col(e->new_bytes, e->new_len, &bpos, st[0], &c0) ||
+        !s11_decode_i64_col(e->new_bytes, e->new_len, &bpos, st[1], &c1) ||
+        !s11_decode_i64_col(e->new_bytes, e->new_len, &bpos, st[2], &bal) ||
+        !s11_decode_i64_col(e->new_bytes, e->new_len, &bpos, st[3], &ver)) {
+        acc->decode_err++;
+        return 0;
+    }
+    acc->shadow_bal[e->rowid - 1] = bal;
+    acc->shadow_ver[e->rowid - 1] = ver;
+    return 0;
+}
+
+static void *s11_worker_thread(void *argp) {
+    S11ThreadArg *a = (S11ThreadArg *)argp;
+    Rng rng = { a->seed };
+    db_worker *w = db_worker_create(0);
+    if (!w) { a->errors++; snprintf(a->first_err, sizeof(a->first_err), "db_worker_create failed"); return NULL; }
+
+    if (!a->is_ivm_reader) {
+        db_conn *c = NULL;
+        if (db_conn_open(a->eng, w, &c) != DB_OK || !c) {
+            db_worker_destroy(w);
+            a->errors++; snprintf(a->first_err, sizeof(a->first_err), "db_conn_open failed");
+            return NULL;
+        }
+        uint64_t lseq = 0;
+        while (!atomic_load_explicit(a->stop, memory_order_acquire)) {
+            int rc = db_begin(c, DB_READ_WRITE);
+            if (rc != DB_OK) { a->conflicts++; continue; }
+            int from_id = 1 + (int)rng_range(&rng, N_ACCTS);
+            int to_id = 1 + (int)rng_range(&rng, N_ACCTS);
+            if (to_id == from_id) to_id = (from_id % N_ACCTS) + 1;
+            int amt = 1 + (int)rng_range(&rng, 50);
+            char sql[256];
+            snprintf(sql, sizeof(sql),
+                     "UPDATE accounts SET bal = bal - %d, ver = ver + 1 WHERE id = %d;"
+                     "UPDATE accounts SET bal = bal + %d, ver = ver + 1 WHERE id = %d;",
+                     amt, from_id, amt, to_id);
+            char *err = NULL;
+            rc = db_exec(c, sql, &err);
+            if (err) sqlite3_free(err);
+            if (rc == DB_OK) {
+                if ((++lseq % 4) == 0) {
+                    int kid = 1 + (int)rng_range(&rng, KV_MAX_KEY);
+                    snprintf(sql, sizeof(sql),
+                             "INSERT OR REPLACE INTO kv_churn(id, v, seq, chk, data) VALUES (%d, %d, %" PRIu64 ", 0, X'01020304');",
+                             kid, amt, lseq);
+                    rc = db_exec(c, sql, &err);
+                    if (err) sqlite3_free(err);
+                }
+            }
+            if (rc == DB_OK) {
+                rc = db_commit(c);
+            }
+            if (rc == DB_OK) {
+                a->commits++;
+            } else {
+                db_rollback(c);
+                a->conflicts++;
+            }
+        }
+        db_conn_close(c);
+        db_worker_destroy(w);
+        return NULL;
+    }
+
+    /* Concurrent Pinned-Root IVM Reader: maintains shadow accounts[] purely from `db_engine_diff_pins`! */
+    int64_t shadow_bal[N_ACCTS];
+    int64_t shadow_ver[N_ACCTS];
+    memset(shadow_bal, 0, sizeof(shadow_bal));
+    memset(shadow_ver, 0, sizeof(shadow_ver));
+
+    db_root_pin *pin_prev = NULL;
+    if (db_engine_pin_current_root(a->eng, &pin_prev) != DB_OK || !pin_prev) {
+        a->errors++; snprintf(a->first_err, sizeof(a->first_err), "initial pin failed");
+        db_worker_destroy(w);
+        return NULL;
+    }
+    uint64_t prev_txid = db_root_pin_txid(pin_prev);
+    uint64_t prev_lin  = db_root_pin_lineage(pin_prev);
+
+    /* Hydrate initial shadow state on pin_prev */
+    db_conn *c_init = NULL;
+    if (db_conn_open_pinned(a->eng, w, pin_prev, &c_init) != DB_OK || !c_init) {
+        a->errors++; snprintf(a->first_err, sizeof(a->first_err), "open_pinned init failed");
+        db_root_pin_release(pin_prev);
+        db_worker_destroy(w);
+        return NULL;
+    }
+    db_stmt *st = NULL;
+    if (db_prepare(c_init, "SELECT id, bal, ver FROM accounts ORDER BY id;", -1, &st, NULL) == DB_OK) {
+        while (db_step_blocking(st) == DB_ROW) {
+            int64_t id = db_column_int64(st, 0);
+            if (id >= 1 && id <= N_ACCTS) {
+                shadow_bal[id - 1] = db_column_int64(st, 1);
+                shadow_ver[id - 1] = db_column_int64(st, 2);
+            }
+        }
+        db_finalize(st);
+    }
+    db_conn_close(c_init);
+
+    while (!atomic_load_explicit(a->stop, memory_order_acquire)) {
+        db_root_pin *pin_curr = NULL;
+        if (db_engine_pin_current_root(a->eng, &pin_curr) != DB_OK || !pin_curr) {
+            a->errors++; snprintf(a->first_err, sizeof(a->first_err), "pin_curr failed");
+            break;
+        }
+        uint64_t curr_txid = db_root_pin_txid(pin_curr);
+        uint64_t curr_lin  = db_root_pin_lineage(pin_curr);
+        if (curr_lin != prev_lin || curr_txid < prev_txid) {
+            a->errors++;
+            snprintf(a->first_err, sizeof(a->first_err), "monotonicity/lineage violation: %" PRIu64 "/%" PRIu64 " -> %" PRIu64 "/%" PRIu64,
+                     prev_lin, prev_txid, curr_lin, curr_txid);
+            db_root_pin_release(pin_curr);
+            break;
+        }
+
+        S11DiffAcc acc = { shadow_bal, shadow_ver, 0, 0 };
+        db_diff_stats dst;
+        memset(&dst, 0, sizeof(dst));
+        int drc = db_engine_diff_pins(a->eng, pin_prev, pin_curr, DB_DIFF_DEFAULT, s11_diff_cb, &acc, &dst);
+        if (drc != DB_OK || acc.decode_err > 0) {
+            a->errors++;
+            snprintf(a->first_err, sizeof(a->first_err), "diff_pins rc=%d decode_err=%d", drc, acc.decode_err);
+            db_root_pin_release(pin_curr);
+            break;
+        }
+        a->diff_entries += acc.entries;
+
+        /* Verify shadow_bal conservation & exact row-by-row match with conn_curr! */
+        int64_t shadow_sum = 0;
+        for (int i = 0; i < N_ACCTS; i++) shadow_sum += shadow_bal[i];
+        if (shadow_sum != TOTAL_BAL) {
+            a->errors++;
+            snprintf(a->first_err, sizeof(a->first_err), "IVM shadow conservation fail: %" PRId64 " != %" PRId64,
+                     shadow_sum, TOTAL_BAL);
+            db_root_pin_release(pin_curr);
+            break;
+        }
+
+        db_conn *c_prev = NULL, *c_curr = NULL;
+        if (db_conn_open_pinned(a->eng, w, pin_prev, &c_prev) != DB_OK ||
+            db_conn_open_pinned(a->eng, w, pin_curr, &c_curr) != DB_OK) {
+            a->errors++; snprintf(a->first_err, sizeof(a->first_err), "open_pinned prev/curr failed");
+            if (c_prev) db_conn_close(c_prev);
+            if (c_curr) db_conn_close(c_curr);
+            db_root_pin_release(pin_curr);
+            break;
+        }
+
+        int64_t sb_prev = 0;
+        if (db_query_i64_coop(w, c_prev, "SELECT SUM(bal) FROM accounts;", &sb_prev, NULL) != DB_OK ||
+            sb_prev != TOTAL_BAL) {
+            a->errors++;
+            snprintf(a->first_err, sizeof(a->first_err), "pin_prev SUM(bal)=%" PRId64 " != %" PRId64, sb_prev, TOTAL_BAL);
+        }
+
+        db_stmt *cst = NULL;
+        if (a->errors == 0 &&
+            db_prepare(c_curr, "SELECT id, bal, ver FROM accounts ORDER BY id;", -1, &cst, NULL) == DB_OK) {
+            int seen = 0;
+            while (db_step_blocking(cst) == DB_ROW) {
+                int64_t id = db_column_int64(cst, 0);
+                int64_t bal = db_column_int64(cst, 1);
+                int64_t ver = db_column_int64(cst, 2);
+                if (id < 1 || id > N_ACCTS || shadow_bal[id - 1] != bal || shadow_ver[id - 1] != ver) {
+                    a->errors++;
+                    snprintf(a->first_err, sizeof(a->first_err),
+                             "IVM shadow mismatch id=%" PRId64 " shadow=(%" PRId64 ",%" PRId64 ") actual=(%" PRId64 ",%" PRId64 ")",
+                             id, shadow_bal[id - 1], shadow_ver[id - 1], bal, ver);
+                    break;
+                }
+                seen++;
+            }
+            db_finalize(cst);
+            if (a->errors == 0 && seen != N_ACCTS) {
+                a->errors++;
+                snprintf(a->first_err, sizeof(a->first_err), "expected %d accounts, saw %d", N_ACCTS, seen);
+            }
+        }
+
+        db_conn_close(c_prev);
+        db_conn_close(c_curr);
+        db_root_pin_release(pin_prev);
+        pin_prev = pin_curr;
+        prev_txid = curr_txid;
+        prev_lin = curr_lin;
+        a->ivm_steps++;
+        if (a->errors > 0) {
+            atomic_store(a->stop, 1);
+            break;
+        }
+        sleep_us(200);
+    }
+
+    db_root_pin_release(pin_prev);
+    db_worker_destroy(w);
+    return NULL;
+}
+
+static int scenario11_concurrent_ivm_pin_diff(void) {
+    char path[256];
+    snprintf(path, sizeof(path), "/tmp/fuzz_conc_s11_%ld.db", (long)getpid());
+    if (init_fuzz_db(path, 1) != 0) return -1;
+
+    db_engine *eng = NULL;
+    if (db_engine_open(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, &eng) != DB_OK || !eng) {
+        fprintf(stderr, "  [FAIL] S11 db_engine_open failed\n");
+        unlink_db_files(path);
+        return -1;
+    }
+
+    _Atomic int stop = 0;
+    S11ThreadArg args[5];
+    pthread_t th[5];
+    memset(args, 0, sizeof(args));
+    for (int i = 0; i < 5; i++) {
+        args[i].eng = eng;
+        args[i].tid = i;
+        args[i].is_ivm_reader = (i >= 3) ? 1 : 0;
+        args[i].stop = &stop;
+        args[i].seed = g_seed ^ ((uint64_t)(i + 111) * 0x9E3779B97F4A7C15ULL);
+        pthread_create(&th[i], NULL, s11_worker_thread, &args[i]);
+    }
+
+    uint64_t t0 = now_ns();
+    uint64_t dur = (uint64_t)(g_quick ? 1 : (g_duration_sec > 3 ? 3 : g_duration_sec)) * 1000000000ULL;
+    while (!atomic_load(&stop) && (now_ns() - t0) < dur) sleep_us(25000);
+    atomic_store(&stop, 1);
+    for (int i = 0; i < 5; i++) pthread_join(th[i], NULL);
+
+    int ok = 1;
+    uint64_t tot_c = 0, tot_cf = 0, tot_ivm = 0, tot_ent = 0;
+    for (int i = 0; i < 5; i++) {
+        tot_c   += args[i].commits;
+        tot_cf  += args[i].conflicts;
+        tot_ivm += args[i].ivm_steps;
+        tot_ent += args[i].diff_entries;
+        if (args[i].errors > 0) {
+            fprintf(stderr, "  [FAIL] S11 thread %d err: %s\n", i, args[i].first_err);
+            ok = 0;
+        }
+    }
+
+    db_stats st;
+    if (ok && (db_engine_stats(eng, &st) != DB_OK || st.active_snapshots != 0)) {
+        fprintf(stderr, "  [FAIL] S11 leaked active_snapshots=%" PRIu64 "\n", st.active_snapshots);
+        ok = 0;
+    }
+
+    db_engine_close(eng);
+
+    if (ok) {
+        sqlite3 *re = NULL;
+        char errbuf[256];
+        if (sqlite3_open(path, &re) != SQLITE_OK || check_integrity(re, false, errbuf, sizeof(errbuf)) != 0) {
+            fprintf(stderr, "  [FAIL] S11 post-close integrity failed: %s\n", re ? errbuf : "open failed");
+            ok = 0;
+        }
+        if (re) sqlite3_close(re);
+    }
+
+    if (ok) {
+        printf("  [PASS] Scenario 11 (Concurrent Pinned-Root IVM Diff + Shadow Conservation): "
+               "commits=%" PRIu64 " conflicts=%" PRIu64 " ivm_steps=%" PRIu64 " diff_entries=%" PRIu64 " leaked_pins=0\n",
+               tot_c, tot_cf, tot_ivm, tot_ent);
+    }
+    unlink_db_files(path);
+    return ok ? 0 : -1;
+}
+
+/* =========================================================================
  * Main Entry Point
  * ========================================================================= */
 
@@ -5044,7 +5416,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--verbose") == 0) {
             g_verbose = 1;
         } else {
-            fprintf(stderr, "Usage: %s [--seed N|random] [--duration SEC] [--quick] [--single-proc] [--scenario 1..10] [--verbose]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--seed N|random] [--duration SEC] [--quick] [--single-proc] [--scenario 1..11] [--verbose]\n", argv[0]);
             return 2;
         }
     }
@@ -5067,6 +5439,7 @@ int main(int argc, char **argv) {
     }
     run_scenario(9, scenario9_object_store_multinode_fuzz);
     run_scenario(10, scenario10_chained_power_loss_concurrent);
+    run_scenario(11, scenario11_concurrent_ivm_pin_diff);
 
     db_engine_reclaim_epoch();
     db_engine_reclaim_epoch();

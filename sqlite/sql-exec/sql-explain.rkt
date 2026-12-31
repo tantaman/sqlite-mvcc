@@ -8,8 +8,7 @@
 ;; `PRAGMA integrity_check` diagnostic directly into owned `SqlResultRows`
 ;; without `snprintf` or raw pointer formatting.
 
-(require (for-syntax racket/base)
-         bedrock/std/optional-box
+(require bedrock/std/optional-box
          bedrock/std/cstring
          bedrock/std/vec
          bedrock/std/bytes-sugar
@@ -161,19 +160,9 @@
   (let-view ([(s n) (bytes-slice b)])
     (sql-result-copy 3 0 s n)))
 
-(define-syntax (text-cell-lit stx)
-  (syntax-case stx ()
-    [(_ str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [len (length bs)])
-       (if (= len 0)
-           #'(let ([nil : (Array u8 1) (array-make 0)])
-               (let-view ([es (array-slice nil)])
-                 (let-view ([e0 (sub-slice es 0 0)])
-                   (sql-result-copy 3 0 e0 0))))
-           #`(let ([arr : (Array u8 #,(datum->syntax stx len)) (array-make #,@(map (lambda (b) (datum->syntax stx b)) bs))])
-               (let-view ([ns (array-slice arr)])
-                 (sql-result-copy 3 0 ns #,(datum->syntax stx len))))))]))
+(define-syntax-rule (text-cell-lit str)
+  (let-view ([(ns len) (slice-lit str)])
+    (sql-result-copy 3 0 ns len)))
 
 (define-fn (push-qp-row! [rows : (Mut SqlResultRows)] [id : i32] [parent : i32]
                          [detail : (Ref Bytes)]) -> Unit
@@ -887,13 +876,11 @@
 ;; evaluation error or `#f` for a CHECK violation into `errs`.
 (define-effect (IcCheckRow [view : (Ref SqlWriteView)] [errs : (Mut SqlIcErrors)]) -> Unit #:call)
 
-(define-syntax (push-ic-table-lit! stx)
-  (syntax-case stx ()
-    [(_ rows n-errors max-errors db-label dl has-label label-done tm prefix)
-     #'(let ([msg (bytes-with-cap 96)])
-         (append-lit! msg prefix)
-         (with-view ([tn tm -> name]) (append-schema-name! msg tn))
-         (push-ic-row! rows n-errors max-errors db-label dl has-label label-done msg))]))
+(define-syntax-rule (push-ic-table-lit! rows n-errors max-errors db-label dl has-label label-done tm prefix)
+  (let ([msg (bytes-with-cap 96)])
+    (append-lit! msg prefix)
+    (with-view ([tn tm -> name]) (append-schema-name! msg tn))
+    (push-ic-row! rows n-errors max-errors db-label dl has-label label-done msg)))
 
 ;; Returns:
 ;;   0  -> SQLITE_OK

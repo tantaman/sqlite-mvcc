@@ -1098,6 +1098,8 @@ pub struct PackageRegistry {
     pub packages: HashMap<String, PackageDef>,
     manifest_to_name: HashMap<PathBuf, String>,
     dir_owner_cache: HashMap<PathBuf, Option<String>>,
+    canonical_cache: HashMap<PathBuf, PathBuf>,
+    file_owner_cache: HashMap<(PathBuf, PathBuf), Option<String>>,
 }
 
 impl PackageRegistry {
@@ -1109,9 +1111,20 @@ impl PackageRegistry {
         self.packages.get(name)
     }
 
+    fn canonical(&mut self, path: &Path) -> PathBuf {
+        if let Some(known) = self.canonical_cache.get(path) {
+            return known.clone();
+        }
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.canonical_cache.insert(path.to_path_buf(), canon.clone());
+        self.canonical_cache
+            .entry(canon.clone())
+            .or_insert_with(|| canon.clone());
+        canon
+    }
+
     pub fn load_manifest(&mut self, manifest_path: &Path) -> Result<String, String> {
-        let canon =
-            std::fs::canonicalize(manifest_path).unwrap_or_else(|_| manifest_path.to_path_buf());
+        let canon = self.canonical(manifest_path);
         if let Some(name) = self.manifest_to_name.get(&canon) {
             return Ok(name.clone());
         }
@@ -1142,9 +1155,12 @@ impl PackageRegistry {
         file: &Path,
         repo_root: &Path,
     ) -> Result<Option<String>, String> {
-        let canon = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-        let repo_canon =
-            std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canon = self.canonical(file);
+        let repo_canon = self.canonical(repo_root);
+        let cache_key = (canon.clone(), repo_canon.clone());
+        if let Some(cached) = self.file_owner_cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
         let start_dir = if canon.is_dir() {
             canon.clone()
         } else {
@@ -1184,6 +1200,7 @@ impl PackageRegistry {
         for d in chain {
             self.dir_owner_cache.insert(d, found.clone());
         }
+        self.file_owner_cache.insert(cache_key, found.clone());
         Ok(found)
     }
 
@@ -1196,8 +1213,7 @@ impl PackageRegistry {
         if self.packages.contains_key(pkg_name) {
             return Ok(Some(pkg_name.to_string()));
         }
-        let repo_canon =
-            std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let repo_canon = self.canonical(repo_root);
         let cand = repo_canon.join(pkg_name).join("main.rkt");
         if is_package_manifest_file(&cand) {
             return self.load_manifest(&cand).map(Some);
@@ -1227,10 +1243,8 @@ impl PackageRegistry {
         target_file: &Path,
         repo_root: &Path,
     ) -> Result<ImportAccess, String> {
-        let caller_canon =
-            std::fs::canonicalize(caller_file).unwrap_or_else(|_| caller_file.to_path_buf());
-        let target_canon =
-            std::fs::canonicalize(target_file).unwrap_or_else(|_| target_file.to_path_buf());
+        let caller_canon = self.canonical(caller_file);
+        let target_canon = self.canonical(target_file);
 
         let caller_pkg_name = self.owner_of_file(&caller_canon, repo_root)?;
         let target_pkg_name = self.owner_of_file(&target_canon, repo_root)?;
@@ -1284,7 +1298,7 @@ impl PackageRegistry {
         file: &Path,
         repo_root: &Path,
     ) -> Result<(), String> {
-        let canon = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        let canon = self.canonical(file);
         let Some(pkg_name) = self.owner_of_file(&canon, repo_root)? else {
             return Ok(());
         };
@@ -1311,7 +1325,7 @@ impl PackageRegistry {
         loc: &Loc,
         repo_root: &Path,
     ) -> Result<(), String> {
-        let canon = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        let canon = self.canonical(file);
         let Some(pkg_name) = self.owner_of_file(&canon, repo_root)? else {
             return Ok(());
         };

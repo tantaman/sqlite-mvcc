@@ -887,12 +887,95 @@ fn racket_fallback_for_procedural_macros_and_dsl() {
     );
 
     // 2. `#lang db/*` DSL file still falls back to Racket and checks cleanly!
-    let root = repo_root();
-    let dsl_file = root.join("sqlite/format/format.rkt");
-    if dsl_file.is_file() {
-        let out = run_bedrockc_with_racket(&root, &["check", "--no-cache", dsl_file.to_str().unwrap()]);
-        assert_ok(&out, "#lang db/format fallback via Racket");
+    #[cfg(unix)]
+    {
+        let db_link = ws.join("db");
+        let _ = std::os::unix::fs::symlink(repo_root().join("db"), &db_link);
     }
+    let dsl_file = write_file(
+        &ws,
+        "mini_fmt.rkt",
+        r#"#lang db/format
+(define-effect Corrupt #:abort)
+(define-varint-codec #:abort Corrupt)
+"#,
+    );
+    let out = run_bedrockc_with_racket(&ws, &["check", "--no-cache", dsl_file.to_str().unwrap()]);
+    assert_ok(&out, "#lang db/format fallback via Racket");
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+/// (i) Macro-generated `define-fn` / `export-c` headers rename dependent slice length
+///     parameters (`[s : (Ref (Slice u8 n))] [n : u64]`) consistently across sibling params,
+///     and hygienic `bytes-sugar` forms (`slice-eq-ci-lit?`, `bytes-lit`, `bytes-eq-lit?`)
+///     expand cleanly across modules even when the caller imports neither `bytes-sugar` nor
+///     the helper bytes module.
+#[test]
+fn macro_dependent_slice_param_and_bytes_sugar_hygiene() {
+    let ws = make_tmp_workspace("dep-slice-hygiene");
+
+    write_file(
+        &ws,
+        "mini_bytes.rkt",
+        r#"#lang bedrock
+(provide MiniBytes bytes-empty bytes-from-slice bytes-len bytes-get)
+
+(define-struct MiniBytes #:layout c
+  [len : u64]
+  [b0  : u8]
+  [b1  : u8])
+
+(define-fn (bytes-empty) -> MiniBytes
+  (MiniBytes 0 0 0))
+
+(define-fn (bytes-from-slice [s : (Ref (Slice u8 n))] [n : u64]) -> MiniBytes
+  (MiniBytes n
+             (if (> n 0) (slice-ref s 0) 0)
+             (if (> n 1) (slice-ref s 1) 0)))
+
+(define-fn (bytes-len [b : (Ref MiniBytes)]) -> u64
+  (field b len))
+
+(define-fn (bytes-get [b : (Ref MiniBytes)] [i : u64]) -> u8
+  (if (= i 0) (field b b0) (field b b1)))
+"#,
+    );
+    write_file(
+        &ws,
+        "helpers.rkt",
+        r#"#lang bedrock
+(require bedrock/std/bytes-sugar "mini_bytes.rkt")
+(provide export-slice-check check-ci check-bytes-ok)
+
+(define-syntax-rule (check-ci s n lit)
+  (slice-eq-ci-lit? s n lit))
+
+(define-syntax-rule (check-bytes-ok)
+  (let ([b (bytes-lit "ok")])
+    (if (bytes-eq-lit? b "ok") 1 0)))
+
+(define-syntax-rule (export-slice-check)
+  (begin
+    (define-fn (helper [s : (Ref (Slice u8 n))] [n : u64]) -> i32
+      (if (check-ci s n "ok") (check-bytes-ok) 0))
+    (export-c (c_check [s : (Ref (Slice u8 n))] [n : u64]) -> i32
+      (helper s n))))
+"#,
+    );
+    let user = write_file(
+        &ws,
+        "user.rkt",
+        r#"#lang bedrock
+(require "helpers.rkt")
+(export-slice-check)
+"#,
+    );
+
+    assert_ok(
+        &run_bedrockc_no_racket(&ws, &["check", "--no-cache", user.to_str().unwrap()]),
+        "macro-generated export-c with dependent slice length & cross-module bytes-sugar (zero Racket)",
+    );
 
     let _ = fs::remove_dir_all(&ws);
 }

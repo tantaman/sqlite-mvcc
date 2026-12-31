@@ -1236,6 +1236,15 @@ int main(void) {
     printf("--- [8/8] Stale-leader fencing, live failover, recovery & --raft-no-forward ---\n");
     {
         int old_leader = leader;
+        /* A transaction that is open while its node loses the lead. */
+        char open_tx[128] = {0};
+        HttpResp br;
+        CHECK(http_req_ex(cl.nodes[old_leader].http_port, "POST", "/v1/dbs/app/pipeline", "rw-secret", NULL,
+                          "{\"requests\":[{\"type\":\"begin\"},"
+                          "{\"type\":\"execute\",\"stmt\":{\"sql\":\"INSERT INTO kv VALUES (310, 'lost_lead')\"}}]}", &br) == 0 &&
+              br.status == 200 && extract_json_str(br.body, "baton", open_tx, sizeof(open_tx)),
+              "transaction opened on the leader before it loses the lead");
+        http_resp_free(&br);
         /* Partition old leader from the rest of the cluster! */
         raft_node_set_partitioned(cl.nodes[old_leader].core->raft, 1);
 
@@ -1295,6 +1304,31 @@ int main(void) {
                               "ro-secret", NULL, qbody, &r) == 0 &&
                   r.status == 200 && strstr(r.body, "after_failover") != NULL,
                   "healed old leader caught up and serves post-failover row via session RYW");
+            http_resp_free(&r);
+
+            /* The transaction from before goes on, but its commit fails. That one may have been sent. */
+            char tx_body[320], next_tx[128] = {0}, safe_h[8] = {0};
+            snprintf(tx_body, sizeof(tx_body),
+                     "{\"baton\":\"%s\",\"requests\":["
+                     "{\"type\":\"execute\",\"stmt\":{\"sql\":\"INSERT INTO kv VALUES (311, 'lost_lead')\"}}]}", open_tx);
+            CHECK(http_req_ex(cl.nodes[old_leader].http_port, "POST", "/v1/dbs/app/pipeline",
+                              "rw-secret", NULL, tx_body, &r) == 0 &&
+                  r.status == 200 && strstr(r.body, "\"error\"") == NULL &&
+                  extract_json_str(r.body, "baton", next_tx, sizeof(next_tx)),
+                  "a transaction can write after its node lost the lead");
+            http_resp_free(&r);
+            snprintf(tx_body, sizeof(tx_body), "{\"baton\":\"%s\",\"requests\":[{\"type\":\"commit\"}]}", next_tx);
+            CHECK(http_req_ex(cl.nodes[old_leader].http_port, "POST", "/v1/dbs/app/pipeline",
+                              "rw-secret", NULL, tx_body, &r) == 0 &&
+                  r.status == 503 && strstr(r.body, "\"NOT_LEADER\"") != NULL,
+                  "its commit answers 503 NOT_LEADER");
+            CHECK(resp_header_val(&r, "X-MVCC-Retry-Safe", safe_h, sizeof(safe_h)) && strcmp(safe_h, "0") == 0,
+                  "the failed commit says that it may have run");
+            http_resp_free(&r);
+            CHECK(http_req_ex(cl.nodes[new_leader].http_port, "POST", "/v1/dbs/app/execute", "ro-secret", NULL,
+                              "{\"sql\":\"SELECT 'rows=' || COUNT(*) FROM kv WHERE k IN (310, 311)\"}", &r) == 0 &&
+                  r.status == 200 && strstr(r.body, "rows=0") != NULL,
+                  "nothing of that transaction was saved");
             http_resp_free(&r);
 
             /* Restart healed follower with --raft-no-forward and verify default strict reject! */

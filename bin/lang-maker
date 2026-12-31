@@ -8,18 +8,21 @@ ensure_bedrockc() {
   if [ -n "${BEDROCKC:-}" ] && [ -x "$BEDROCKC" ]; then
     return 0
   fi
-  BEDROCKC="$REPO_ROOT/compiler/target/release/bedrockc"
-  local need_build=0
-  if [ ! -x "$BEDROCKC" ]; then
-    need_build=1
-  elif [ "$REPO_ROOT/compiler/Cargo.toml" -nt "$BEDROCKC" ]; then
-    need_build=1
-  elif [ -n "$(find "$REPO_ROOT/compiler/src" -name '*.rs' -newer "$BEDROCKC" -print -quit 2>/dev/null)" ]; then
-    need_build=1
-  fi
-  if [ "$need_build" -eq 1 ]; then
-    cargo build --release --manifest-path "$REPO_ROOT/compiler/Cargo.toml" >&2
-  fi
+  # BEDROCKC_PROFILE=quick builds it faster. What it compiles is the same, so a release build will do.
+  local profile
+  for profile in release "${BEDROCKC_PROFILE:-release}"; do
+    BEDROCKC="$REPO_ROOT/compiler/target/$profile/bedrockc"
+    if bedrockc_is_current; then
+      return 0
+    fi
+  done
+  cargo build --profile "$profile" --manifest-path "$REPO_ROOT/compiler/Cargo.toml" >&2
+}
+
+bedrockc_is_current() {
+  [ -x "$BEDROCKC" ] &&
+    [ ! "$REPO_ROOT/compiler/Cargo.toml" -nt "$BEDROCKC" ] &&
+    [ -z "$(find "$REPO_ROOT/compiler/src" -name '*.rs' -newer "$BEDROCKC" -print -quit 2>/dev/null)" ]
 }
 
 detect_file_lang() {

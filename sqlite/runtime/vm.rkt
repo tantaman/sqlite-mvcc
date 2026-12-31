@@ -1,23 +1,17 @@
-#lang db/vm
+#lang bedrock
 
-;; SQLite VDBE Bytecode Virtual Machine (`#lang db/vm`).
+;; SQLite VDBE Bytecode Virtual Machine.
 ;;
-;; Generates FOUR synchronized artifacts from single declarative VM definitions:
-;;   1. Instruction structs (`SqlVdbe-Inst`, `SqlYieldVdbe-Inst`) + opcode tags
-;;   2. Bytecode verifiers (`verify-SqlVdbe`, `verify-SqlVdbe-ok?`,
-;;      `verify-SqlYieldVdbe`, `verify-SqlYieldVdbe-ok?`)
-;;   3. Dispatch loops (`exec-SqlVdbe`, `run-SqlVdbe`, `exec-SqlYieldVdbe`,
-;;      `run-SqlYieldVdbe`) with power-of-two masked register files proven in
-;;      bounds by Z3 QF_BV with ZERO per-operand runtime bounds checks
-;;   4. EXPLAIN formatters (`explain-SqlVdbe`, `explain-SqlVdbe->string`,
-;;      `explain-SqlYieldVdbe`, `explain-SqlYieldVdbe->string`, also in `explain`
-;;      submodule)
+;; Defines both `SqlVdbe` (64-register masked VDBE with Clock/Random effects)
+;; and `SqlYieldVdbe` (32-register cooperative yielding VDBE with Suspend/Track
+;; effects every 16 instructions), with Z3 QF_BV bounds-proven power-of-two
+;; register masking and bytecode verification.
 ;;
 ;; Uses plain-data `VdbeVal` registers for O(1) zero-allocation register moves
 ;; and arithmetic, converting seamlessly to/from `SqlVal` and real SQLite 3
-;; binary records (`sqlite/format.rkt`) and MVCC scans (`sqlite/mvcc.rkt`).
+;; binary records (`sqlite/format/format.rkt`) and MVCC scans (`sqlite/storage/mvcc.rkt`).
 
-(require db/func/effects
+(require bedrock/std/sys
          "../common/bytes.rkt"
          "../format/value.rkt"
          "../format/format.rkt"
@@ -48,7 +42,7 @@
  vdbe-eq vdbe-ne vdbe-lt vdbe-le vdbe-gt vdbe-ge
  vdbe-val->sql-val
  sql-val->vdbe-val
- ;; SqlVdbe instruction struct, constants, verifier, interpreter & EXPLAIN
+ ;; SqlVdbe instruction struct, constants, verifier & interpreter
  SqlVdbe-Inst
  SqlVdbe-reg-count
  SqlVdbe-op-count
@@ -63,9 +57,6 @@
  verify-SqlVdbe-ok?
  exec-SqlVdbe
  run-SqlVdbe
- SqlVdbe-opcode-table
- explain-SqlVdbe
- explain-SqlVdbe->string
  ;; Instruction builder helpers
  vdbe-inst-int
  vdbe-inst-real
@@ -73,7 +64,7 @@
  vdbe-exec-verified
  vdbe-eval-row-predicate
  vdbe-filter-table-count
- ;; Cooperative yielding VDBE VM (#:reg-count 32, #:yield-interval 16, Suspend + Track)
+ ;; Cooperative yielding VDBE VM (32 regs, yield every 16 ops, Suspend + Track)
  SqlYieldVdbe-Inst
  SqlYieldVdbe-reg-count
  SqlYieldVdbe-op-count
@@ -85,9 +76,6 @@
  verify-SqlYieldVdbe-ok?
  exec-SqlYieldVdbe
  run-SqlYieldVdbe
- SqlYieldVdbe-opcode-table
- explain-SqlYieldVdbe
- explain-SqlYieldVdbe->string
  yvdbe-inst-int)
 
 ;; ============================================================================
@@ -161,7 +149,7 @@
       [(= t 2) (f!= (field v fval) 0.0)]
       [else    (f!= (field v fval) 0.0)])))
 
-;; Conversions between `VdbeVal` and `SqlVal` (`sqlite/value.rkt`)
+;; Conversions between `VdbeVal` and `SqlVal`
 (define-fn (vdbe-val->sql-val [v : VdbeVal]) -> SqlVal
   (let ([t (field v tag)])
     (cond
@@ -282,7 +270,7 @@
       [(= t 2) (vdbe-real (fneg (field a fval)))]
       [else    (vdbe-real (fneg (vdbe-to-f64 a)))])))
 
-;; Exact SQLite 3-valued logic (NULL AND 0 = 0; NULL OR 1 = 1!)
+;; Exact SQLite 3-valued logic (NULL AND 0 = 0; NULL OR 1 = 1)
 (define-fn (vdbe-not [a : VdbeVal]) -> VdbeVal
   (if (vdbe-is-null? a)
       (vdbe-null)
@@ -337,7 +325,7 @@
       (vdbe-null)
       (vdbe-int (if (>= (vdbe-cmp a b) 0) 1 0))))
 
-;; Scalar SQL function bridges calling `sqlite/funcs.rkt`
+;; Scalar SQL function bridges calling `sqlite/runtime/funcs.rkt`
 (define-fn (vdbe-fn-abs [a : VdbeVal]) -> VdbeVal
   (let* ([sa  (if (>= (field a tag) 3)
                   (SqlReal (field a fval))
@@ -383,142 +371,145 @@
         (sql-val->vdbe-val res))))
 
 (define-fn (vdbe-fn-coalesce [a : VdbeVal] [b : VdbeVal]) -> VdbeVal
-  (if (or (>= (field a tag) 3) (>= (field b tag) 3))
-      (if (vdbe-is-null? a) b a)
-      (let* ([sa  (vdbe-val->sql-val a)]
-             [sb  (vdbe-val->sql-val b)]
-             [res (sql-coalesce2 sa sb)])
-        (sql-val->vdbe-val res))))
+  (vdbe-fn-ifnull a b))
 
 ;; ============================================================================
 ;; 1. Primary SQLite VDBE Bytecode Virtual Machine (`SqlVdbe`)
 ;; ============================================================================
 
-(define-vm SqlVdbe
-  #:reg-type VdbeVal
-  #:reg-count 64
-  #:reg-init (VdbeVal 0 0 0.0 0)
-  #:abort VmErr
-  #:effects (Clock Random)
+(define-const SqlVdbe-reg-count : u64 64)
+(define-const SqlVdbe-op-count  : u64 36)
 
-  ;; --- Constants & Register Moves ---
-  (opcode OP_NULL ([dst : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-null)))
+(define-const OP_NULL      : u8 0)
+(define-const OP_INT       : u8 1)
+(define-const OP_REAL_BITS : u8 2)
+(define-const OP_POOL_TEXT : u8 3)
+(define-const OP_POOL_BLOB : u8 4)
+(define-const OP_COPY      : u8 5)
+(define-const OP_ADD       : u8 6)
+(define-const OP_SUB       : u8 7)
+(define-const OP_MUL       : u8 8)
+(define-const OP_DIV       : u8 9)
+(define-const OP_REM       : u8 10)
+(define-const OP_NEG       : u8 11)
+(define-const OP_NOT       : u8 12)
+(define-const OP_AND       : u8 13)
+(define-const OP_OR        : u8 14)
+(define-const OP_EQ        : u8 15)
+(define-const OP_NE        : u8 16)
+(define-const OP_LT        : u8 17)
+(define-const OP_LE        : u8 18)
+(define-const OP_GT        : u8 19)
+(define-const OP_GE        : u8 20)
+(define-const OP_IS_NULL   : u8 21)
+(define-const OP_NOT_NULL  : u8 22)
+(define-const OP_ABS       : u8 23)
+(define-const OP_ROUND     : u8 24)
+(define-const OP_SIGN      : u8 25)
+(define-const OP_IFNULL    : u8 26)
+(define-const OP_NULLIF    : u8 27)
+(define-const OP_COALESCE  : u8 28)
+(define-const OP_RANDOM    : u8 29)
+(define-const OP_UNIXEPOCH : u8 30)
+(define-const OP_GOTO      : u8 31)
+(define-const OP_IF        : u8 32)
+(define-const OP_IF_NOT    : u8 33)
+(define-const OP_IF_NULL   : u8 34)
+(define-const OP_HALT      : u8 35)
 
-  (opcode OP_INT ([dst : reg] [val : imm-i64]) #:flags (pure)
-    (reg-set! dst (vdbe-int val)))
+(define-struct SqlVdbe-Inst #:layout c
+  [op : u8]
+  [p1 : u64]
+  [p2 : u64]
+  [p3 : u64])
 
-  (opcode OP_REAL_BITS ([dst : reg] [bits : imm-u64]) #:flags (pure)
-    (reg-set! dst (vdbe-real (bits->f64 bits))))
+(define-fn (verify-SqlVdbe [prog : (Ref (Slice SqlVdbe-Inst n))] [n : u64]) -> bool
+  #:effects (VmErr)
+  (for-index ([pc n])
+    (let* ([inst (slice-ref prog pc)]
+           [op (field inst op)]
+           [p1 (field inst p1)]
+           [p2 (field inst p2)]
+           [p3 (field inst p3)])
+      (switch op
+        [(0 1 2 3 4 29 30 35)
+         (unless (< p1 64) (perform VmErr))]
+        [(5 11 12 21 22 23 25)
+         (unless (and (< p1 64) (< p2 64)) (perform VmErr))]
+        [(6 7 8 9 10 13 14 15 16 17 18 19 20 24 26 27 28)
+         (unless (and (< p1 64) (< p2 64) (< p3 64)) (perform VmErr))]
+        [31
+         (unless (< p1 n) (perform VmErr))]
+        [(32 33 34)
+         (unless (and (< p1 64) (< p2 n)) (perform VmErr))]
+        [else (perform VmErr)])))
+  #t)
 
-  (opcode OP_POOL_TEXT ([dst : reg] [idx : imm-u64]) #:flags (pure)
-    (reg-set! dst (vdbe-pool-text idx)))
+(define-fn (verify-SqlVdbe-ok? [prog : (Ref (Slice SqlVdbe-Inst n))] [n : u64]) -> bool
+  (handle (verify-SqlVdbe prog n)
+    [(VmErr) #f]))
 
-  (opcode OP_POOL_BLOB ([dst : reg] [idx : imm-u64]) #:flags (pure)
-    (reg-set! dst (vdbe-pool-blob idx)))
+(define-fn (exec-SqlVdbe [prog : (Ref (Slice SqlVdbe-Inst n))]
+                         [n : u64]
+                         [regs : (Mut (Slice VdbeVal 64))]) -> VdbeVal
+  #:effects (VmErr Clock Random)
+  (loop ([pc : u64 0]) #:invariant (<= pc n)
+    (when (>= pc n) (perform VmErr))
+    (let* ([inst (slice-ref prog pc)]
+           [op (field inst op)]
+           [r1 (bitand (field inst p1) 63)]
+           [r2 (bitand (field inst p2) 63)]
+           [r3 (bitand (field inst p3) 63)])
+      (switch op
+        [0  (slice-set! regs r1 (vdbe-null))                                        (recur (+ pc 1))]
+        [1  (slice-set! regs r1 (vdbe-int (trunc i64 (field inst p2))))             (recur (+ pc 1))]
+        [2  (slice-set! regs r1 (vdbe-real (bits->f64 (field inst p2))))            (recur (+ pc 1))]
+        [3  (slice-set! regs r1 (vdbe-pool-text (field inst p2)))                   (recur (+ pc 1))]
+        [4  (slice-set! regs r1 (vdbe-pool-blob (field inst p2)))                   (recur (+ pc 1))]
+        [5  (slice-set! regs r1 (slice-ref regs r2))                                (recur (+ pc 1))]
+        [6  (slice-set! regs r1 (vdbe-add (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [7  (slice-set! regs r1 (vdbe-sub (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [8  (slice-set! regs r1 (vdbe-mul (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [9  (slice-set! regs r1 (vdbe-div (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [10 (slice-set! regs r1 (vdbe-rem (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [11 (slice-set! regs r1 (vdbe-neg (slice-ref regs r2)))                     (recur (+ pc 1))]
+        [12 (slice-set! regs r1 (vdbe-not (slice-ref regs r2)))                     (recur (+ pc 1))]
+        [13 (slice-set! regs r1 (vdbe-and (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [14 (slice-set! regs r1 (vdbe-or  (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [15 (slice-set! regs r1 (vdbe-eq  (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [16 (slice-set! regs r1 (vdbe-ne  (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [17 (slice-set! regs r1 (vdbe-lt  (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [18 (slice-set! regs r1 (vdbe-le  (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [19 (slice-set! regs r1 (vdbe-gt  (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [20 (slice-set! regs r1 (vdbe-ge  (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [21 (slice-set! regs r1 (vdbe-int (if (vdbe-is-null? (slice-ref regs r2)) 1 0))) (recur (+ pc 1))]
+        [22 (slice-set! regs r1 (vdbe-int (if (vdbe-is-null? (slice-ref regs r2)) 0 1))) (recur (+ pc 1))]
+        [23 (slice-set! regs r1 (vdbe-fn-abs (slice-ref regs r2)))                  (recur (+ pc 1))]
+        [24 (slice-set! regs r1 (vdbe-fn-round (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [25 (slice-set! regs r1 (vdbe-fn-sign (slice-ref regs r2)))                 (recur (+ pc 1))]
+        [26 (slice-set! regs r1 (vdbe-fn-ifnull (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [27 (slice-set! regs r1 (vdbe-fn-nullif (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [28 (slice-set! regs r1 (vdbe-fn-coalesce (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1))]
+        [29 (let ([v (sql-random)]) (slice-set! regs r1 (sql-val->vdbe-val v)) (recur (+ pc 1)))]
+        [30 (let ([v (sql-unixepoch)]) (slice-set! regs r1 (sql-val->vdbe-val v)) (recur (+ pc 1)))]
+        [31 (let ([tgt (field inst p1)]) (when (>= tgt n) (perform VmErr)) (recur tgt))]
+        [32 (if (vdbe-truthy? (slice-ref regs r1))
+                (let ([tgt (field inst p2)]) (when (>= tgt n) (perform VmErr)) (recur tgt))
+                (recur (+ pc 1)))]
+        [33 (if (vdbe-truthy? (slice-ref regs r1))
+                (recur (+ pc 1))
+                (let ([tgt (field inst p2)]) (when (>= tgt n) (perform VmErr)) (recur tgt)))]
+        [34 (if (vdbe-is-null? (slice-ref regs r1))
+                (let ([tgt (field inst p2)]) (when (>= tgt n) (perform VmErr)) (recur tgt))
+                (recur (+ pc 1)))]
+        [35 (slice-ref regs r1)]
+        [else (perform VmErr)]))))
 
-  (opcode OP_COPY ([dst : reg] [src : reg]) #:flags (pure)
-    (reg-set! dst (reg-ref src)))
-
-  ;; --- Arithmetic (NULL propagation & Int/Real promotion) ---
-  (opcode OP_ADD ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-add (reg-ref a) (reg-ref b))))
-
-  (opcode OP_SUB ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-sub (reg-ref a) (reg-ref b))))
-
-  (opcode OP_MUL ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-mul (reg-ref a) (reg-ref b))))
-
-  (opcode OP_DIV ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-div (reg-ref a) (reg-ref b))))
-
-  (opcode OP_REM ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-rem (reg-ref a) (reg-ref b))))
-
-  (opcode OP_NEG ([dst : reg] [src : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-neg (reg-ref src))))
-
-  ;; --- 3-Valued SQL Logic ---
-  (opcode OP_NOT ([dst : reg] [src : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-not (reg-ref src))))
-
-  (opcode OP_AND ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-and (reg-ref a) (reg-ref b))))
-
-  (opcode OP_OR ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-or (reg-ref a) (reg-ref b))))
-
-  ;; --- 3-Valued Comparisons & Null Checks ---
-  (opcode OP_EQ ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-eq (reg-ref a) (reg-ref b))))
-
-  (opcode OP_NE ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-ne (reg-ref a) (reg-ref b))))
-
-  (opcode OP_LT ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-lt (reg-ref a) (reg-ref b))))
-
-  (opcode OP_LE ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-le (reg-ref a) (reg-ref b))))
-
-  (opcode OP_GT ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-gt (reg-ref a) (reg-ref b))))
-
-  (opcode OP_GE ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-ge (reg-ref a) (reg-ref b))))
-
-  (opcode OP_IS_NULL ([dst : reg] [src : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-int (if (vdbe-is-null? (reg-ref src)) 1 0))))
-
-  (opcode OP_NOT_NULL ([dst : reg] [src : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-int (if (vdbe-is-null? (reg-ref src)) 0 1))))
-
-  ;; --- Scalar SQL Functions (calling `sqlite/funcs`) ---
-  (opcode OP_ABS ([dst : reg] [src : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-fn-abs (reg-ref src))))
-
-  (opcode OP_ROUND ([dst : reg] [x : reg] [digits : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-fn-round (reg-ref x) (reg-ref digits))))
-
-  (opcode OP_SIGN ([dst : reg] [src : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-fn-sign (reg-ref src))))
-
-  (opcode OP_IFNULL ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-fn-ifnull (reg-ref a) (reg-ref b))))
-
-  (opcode OP_NULLIF ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-fn-nullif (reg-ref a) (reg-ref b))))
-
-  (opcode OP_COALESCE ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-fn-coalesce (reg-ref a) (reg-ref b))))
-
-  (opcode OP_RANDOM ([dst : reg]) #:flags (nondet)
-    (let ([v (sql-random)])
-      (reg-set! dst (sql-val->vdbe-val v))))
-
-  (opcode OP_UNIXEPOCH ([dst : reg]) #:flags (nondet)
-    (let ([v (sql-unixepoch)])
-      (reg-set! dst (sql-val->vdbe-val v))))
-
-  ;; --- Control Flow ---
-  (opcode OP_GOTO ([target : jump]) #:flags (branch)
-    (jump! target))
-
-  (opcode OP_IF ([cond-r : reg] [target : jump]) #:flags (branch)
-    (when (vdbe-truthy? (reg-ref cond-r))
-      (jump! target)))
-
-  (opcode OP_IF_NOT ([cond-r : reg] [target : jump]) #:flags (branch)
-    (unless (vdbe-truthy? (reg-ref cond-r))
-      (jump! target)))
-
-  (opcode OP_IF_NULL ([cond-r : reg] [target : jump]) #:flags (branch)
-    (when (vdbe-is-null? (reg-ref cond-r))
-      (jump! target)))
-
-  (opcode OP_HALT ([src : reg]) #:flags (halt)
-    (halt! (reg-ref src))))
+(define-fn (run-SqlVdbe [prog : (Ref (Slice SqlVdbe-Inst n))] [n : u64]) -> VdbeVal
+  #:effects (VmErr Clock Random)
+  (let ([reg-arr (array-repeat (VdbeVal 0 0 0.0 0) 64)])
+    (let-view #:mut ([regs (array-slice reg-arr)])
+      (exec-SqlVdbe prog n regs))))
 
 ;; Convenience typed instruction builders
 (define-fn (vdbe-inst-int [dst : u64] [v : i64]) -> SqlVdbe-Inst
@@ -531,8 +522,6 @@
 ;; 2. Verified Execution, SQLite Record Filtering & MVCC Scan Integration
 ;; ============================================================================
 
-;; Verify bytecode with `verify-SqlVdbe`, then execute with `run-SqlVdbe`.
-;; Propagates `Clock` and `Random` effects cleanly to the top-level runtime boundary.
 (define-fn (vdbe-exec-verified [prog : (Ref (Slice SqlVdbe-Inst n))] [n : u64]) -> VdbeVal
   #:effects (Clock Random VmErr)
   (let ([_ok (verify-SqlVdbe prog n)])
@@ -542,9 +531,6 @@
   #:ensures (<= result 64)
   (if (< n 64) n 64))
 
-;; Decode columns `0..ncols-1` from a real SQLite 3 binary record (`sqlite/format`)
-;; into registers `0..ncols-1`, run verified `SqlVdbe` bytecode filter, and return
-;; truthiness of the halted register.
 (define-fn (vdbe-eval-row-predicate [prog : (Ref (Slice SqlVdbe-Inst n))]
                                     [n : u64]
                                     [rec : (Ref Bytes)]
@@ -562,8 +548,6 @@
                  (exec-SqlVdbe prog n regs))])
       (vdbe-truthy? res))))
 
-;; Helper returning i32 status code so `EmitKv` callback never aborts mid-scan:
-;;   1 = predicate true, 0 = predicate false, -1 = VmErr, -2 = Corrupt
 (define-fn (vdbe-eval-row-predicate-code [prog : (Ref (Slice SqlVdbe-Inst n))]
                                          [n : u64]
                                          [rec : (Ref Bytes)]
@@ -578,8 +562,6 @@
   [matched : u64]
   [err     : i32])
 
-;; Scan an MVCC table inside `tx` (`sqlite/mvcc`), decoding each SQLite binary
-;; record into `SqlVdbe` registers and counting rows matching `prog`.
 (define-fn (vdbe-filter-table-count [tx : (Mut TxState)]
                                     [table-id : u32]
                                     [prog : (Ref (Slice SqlVdbe-Inst n))]
@@ -606,51 +588,89 @@
 ;; 3. Cooperative Yielding VM (`SqlYieldVdbe`: 32 regs, yield every 16 opcodes)
 ;; ============================================================================
 
-(define-vm SqlYieldVdbe
-  #:reg-type VdbeVal
-  #:reg-count 32
-  #:reg-init (VdbeVal 0 0 0.0 0)
-  #:yield-interval 16
-  #:abort VmErr
-  #:effects (Suspend Track)
+(define-const SqlYieldVdbe-reg-count : u64 32)
+(define-const SqlYieldVdbe-op-count  : u64 12)
 
-  (opcode YOP_NULL ([dst : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-null)))
+(define-const YOP_NULL      : u8 0)
+(define-const YOP_INT       : u8 1)
+(define-const YOP_COPY      : u8 2)
+(define-const YOP_ADD       : u8 3)
+(define-const YOP_SUB       : u8 4)
+(define-const YOP_MUL       : u8 5)
+(define-const YOP_LT        : u8 6)
+(define-const YOP_TRACK_KEY : u8 7)
+(define-const YOP_GOTO      : u8 8)
+(define-const YOP_IF        : u8 9)
+(define-const YOP_IF_NOT    : u8 10)
+(define-const YOP_HALT      : u8 11)
 
-  (opcode YOP_INT ([dst : reg] [val : imm-i64]) #:flags (pure)
-    (reg-set! dst (vdbe-int val)))
+(define-struct SqlYieldVdbe-Inst #:layout c
+  [op : u8]
+  [p1 : u64]
+  [p2 : u64]
+  [p3 : u64])
 
-  (opcode YOP_COPY ([dst : reg] [src : reg]) #:flags (pure)
-    (reg-set! dst (reg-ref src)))
+(define-fn (verify-SqlYieldVdbe [prog : (Ref (Slice SqlYieldVdbe-Inst n))] [n : u64]) -> bool
+  #:effects (VmErr)
+  (for-index ([pc n])
+    (let* ([inst (slice-ref prog pc)]
+           [op (field inst op)]
+           [p1 (field inst p1)]
+           [p2 (field inst p2)]
+           [p3 (field inst p3)])
+      (switch op
+        [(0 1 7 11) (unless (< p1 32) (perform VmErr))]
+        [2          (unless (and (< p1 32) (< p2 32)) (perform VmErr))]
+        [(3 4 5 6)  (unless (and (< p1 32) (< p2 32) (< p3 32)) (perform VmErr))]
+        [8          (unless (< p1 n) (perform VmErr))]
+        [(9 10)     (unless (and (< p1 32) (< p2 n)) (perform VmErr))]
+        [else       (perform VmErr)])))
+  #t)
 
-  (opcode YOP_ADD ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-add (reg-ref a) (reg-ref b))))
+(define-fn (verify-SqlYieldVdbe-ok? [prog : (Ref (Slice SqlYieldVdbe-Inst n))] [n : u64]) -> bool
+  (handle (verify-SqlYieldVdbe prog n)
+    [(VmErr) #f]))
 
-  (opcode YOP_SUB ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-sub (reg-ref a) (reg-ref b))))
+(define-fn (exec-SqlYieldVdbe [prog : (Ref (Slice SqlYieldVdbe-Inst n))]
+                              [n : u64]
+                              [regs : (Mut (Slice VdbeVal 32))]) -> VdbeVal
+  #:effects (VmErr Suspend Track)
+  (loop ([pc : u64 0] [steps : u64 0]) #:invariant (<= pc n)
+    (when (>= pc n) (perform VmErr))
+    (let ([next-steps : u64
+           (let ([s1 (+ steps 1)])
+             (if (>= s1 16)
+                 (begin (perform Suspend) 0)
+                 s1))])
+      (let* ([inst (slice-ref prog pc)]
+             [op (field inst op)]
+             [r1 (bitand (field inst p1) 31)]
+             [r2 (bitand (field inst p2) 31)]
+             [r3 (bitand (field inst p3) 31)])
+        (switch op
+          [0  (slice-set! regs r1 (vdbe-null))                                        (recur (+ pc 1) next-steps)]
+          [1  (slice-set! regs r1 (vdbe-int (trunc i64 (field inst p2))))             (recur (+ pc 1) next-steps)]
+          [2  (slice-set! regs r1 (slice-ref regs r2))                                (recur (+ pc 1) next-steps)]
+          [3  (slice-set! regs r1 (vdbe-add (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1) next-steps)]
+          [4  (slice-set! regs r1 (vdbe-sub (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1) next-steps)]
+          [5  (slice-set! regs r1 (vdbe-mul (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1) next-steps)]
+          [6  (slice-set! regs r1 (vdbe-lt  (slice-ref regs r2) (slice-ref regs r3))) (recur (+ pc 1) next-steps)]
+          [7  (perform Track (vdbe-to-i64 (slice-ref regs r1)))                       (recur (+ pc 1) next-steps)]
+          [8  (let ([tgt (field inst p1)]) (when (>= tgt n) (perform VmErr)) (recur tgt next-steps))]
+          [9  (if (vdbe-truthy? (slice-ref regs r1))
+                  (let ([tgt (field inst p2)]) (when (>= tgt n) (perform VmErr)) (recur tgt next-steps))
+                  (recur (+ pc 1) next-steps))]
+          [10 (if (vdbe-truthy? (slice-ref regs r1))
+                  (recur (+ pc 1) next-steps)
+                  (let ([tgt (field inst p2)]) (when (>= tgt n) (perform VmErr)) (recur tgt next-steps)))]
+          [11 (slice-ref regs r1)]
+          [else (perform VmErr)])))))
 
-  (opcode YOP_MUL ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-mul (reg-ref a) (reg-ref b))))
-
-  (opcode YOP_LT ([dst : reg] [a : reg] [b : reg]) #:flags (pure)
-    (reg-set! dst (vdbe-lt (reg-ref a) (reg-ref b))))
-
-  (opcode YOP_TRACK_KEY ([key-r : reg]) #:flags (read)
-    (perform Track (vdbe-to-i64 (reg-ref key-r))))
-
-  (opcode YOP_GOTO ([target : jump]) #:flags (branch)
-    (jump! target))
-
-  (opcode YOP_IF ([cond-r : reg] [target : jump]) #:flags (branch)
-    (when (vdbe-truthy? (reg-ref cond-r))
-      (jump! target)))
-
-  (opcode YOP_IF_NOT ([cond-r : reg] [target : jump]) #:flags (branch)
-    (unless (vdbe-truthy? (reg-ref cond-r))
-      (jump! target)))
-
-  (opcode YOP_HALT ([src : reg]) #:flags (halt)
-    (halt! (reg-ref src))))
+(define-fn (run-SqlYieldVdbe [prog : (Ref (Slice SqlYieldVdbe-Inst n))] [n : u64]) -> VdbeVal
+  #:effects (VmErr Suspend Track)
+  (let ([reg-arr (array-repeat (VdbeVal 0 0 0.0 0) 32)])
+    (let-view #:mut ([regs (array-slice reg-arr)])
+      (exec-SqlYieldVdbe prog n regs))))
 
 (define-fn (yvdbe-inst-int [dst : u64] [v : i64]) -> SqlYieldVdbe-Inst
   (SqlYieldVdbe-Inst YOP_INT dst (trunc u64 v) 0))

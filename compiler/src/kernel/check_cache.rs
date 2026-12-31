@@ -15,17 +15,22 @@ use std::time::Instant;
 use crate::cache::write_file_atomic;
 use crate::expand::{find_repo_root, resolve_collection_path};
 use crate::kernel::ast::{DUnion, KRef, ModuleArtifact, ObligationOutcome};
-use crate::kernel::codec::{Codec, Reader, Writer};
+use crate::kernel::codec::{codec_struct, read_file, write_file, Codec, Reader, Writer};
 use crate::kernel::decls::{
     actor_signature, export_c_signature, fn_signature, global_signature, DeclStore,
 };
 use crate::kernel::name::Name;
 use crate::kernel::parse::{ImportedSymbols, ModuleLoader, ParsedModule, Requirement};
+use crate::kernel::saved_module::SavedModule;
 use crate::kernel::smt::{effective_settings, ProofStore, SmtStats};
+use crate::kernel::specialize::{
+    check_specializations, respecialize_program, SpecCheck, SpecGraph, SpecProg, SpecSettings,
+};
 use crate::kernel::{
     check_module_with_store, check_program_uncached, summarize_module_capabilities,
     verify_grant_summaries, verify_program_grants, CheckOptions, CheckTimings,
 };
+use crate::parallel::{in_parallel, Background, Saves};
 use crate::package::{EffectPolicy, ImportAccess, ImportCFileRule, ImportCPolicy};
 use crate::sexpr::parse_file;
 use crate::sha256::{sha256_bytes, to_hex};
@@ -35,6 +40,9 @@ const COMPILER_ID: &str = env!("BEDROCKC_SOURCE_ID");
 
 /// Results kept for each module, so that undoing an edit or switching options finds them again.
 const KEPT_PER_MODULE: usize = 8;
+/// How many combinations of target and flags to keep a program's functions for. They take tens
+/// of megabytes in a program of thousands of functions.
+const KEPT_PROGRAMS: usize = 3;
 
 type Hash = [u8; 32];
 
@@ -99,11 +107,24 @@ impl Interface {
             )*};
         }
         scan!(
-            &art.structs, &art.unions, &art.effects, &art.consts, &globals, &art.dispatch_tables,
-            &fns, &exports_c, &art.imports_c, &actors
+            &art.structs,
+            &art.unions,
+            &art.effects,
+            &art.consts,
+            &globals,
+            &art.dispatch_tables,
+            &fns,
+            &exports_c,
+            &art.imports_c,
+            &actors
         );
         let exports_variant = |u: &&DUnion| u.variants.iter().any(|v| exported(&v.tag));
-        work.extend(art.unions.iter().filter(exports_variant).map(|u| Name::new(&u.name)));
+        work.extend(
+            art.unions
+                .iter()
+                .filter(exports_variant)
+                .map(|u| Name::new(&u.name)),
+        );
         let mut visible: HashSet<Name> = HashSet::new();
         while let Some(name) = work.pop() {
             if visible.insert(name) {
@@ -112,11 +133,19 @@ impl Interface {
         }
         let visible: HashSet<&str> = visible.iter().map(Name::as_str).collect();
         let named = |names: &HashSet<String>| -> HashSet<String> {
-            names.iter().filter(|n| visible.contains(n.as_str())).cloned().collect()
+            names
+                .iter()
+                .filter(|n| visible.contains(n.as_str()))
+                .cloned()
+                .collect()
         };
         macro_rules! keep {
             ($decls:expr) => {
-                $decls.iter().filter(|d| visible.contains(d.name.as_str())).cloned().collect()
+                $decls
+                    .iter()
+                    .filter(|d| visible.contains(d.name.as_str()))
+                    .cloned()
+                    .collect()
             };
         }
         Self {
@@ -146,8 +175,8 @@ impl Interface {
                 may_suspend_fns: art
                     .may_suspend_fns
                     .iter()
-                    .filter(|(n, _)| visible.contains(n.as_str()))
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .filter(|(name, _)| visible.contains(name.as_str()))
+                    .map(|(name, kind)| (name.clone(), kind.clone()))
                     .collect(),
                 may_actor_suspend_fns: named(&art.may_actor_suspend_fns),
                 may_impure_c_fns: art
@@ -218,10 +247,7 @@ impl Codec for Interface {
         pkg_name.put(w);
         opaque_types.put(w);
         public_effects.put(w);
-        // An importer's key covers the modules it sees through these.
-        if !w.is_for_hash() {
-            imports.put(w);
-        }
+        imports.put(w);
         provides.put(w);
         provide_all.put(w);
         structs.put(w);
@@ -279,23 +305,12 @@ impl Codec for Interface {
 // Stored results
 // ============================================================================
 
-/// What `check` does for an entry module beyond checking modules one by one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WholeProgram {
-    Nothing,
-    /// Obligations about sizes that depend on the target.
-    TargetSizes,
-    /// Specialization from its C exports and actors, through every body they reach.
-    Specialize,
-}
-
-crate::kernel::codec::codec_enum! {
-    WholeProgram { 0 Nothing, 1 TargetSizes, 2 Specialize }
-}
-
 /// A module check that passed.
 #[derive(Clone, Debug)]
 struct Pass {
+    /// The build of `bedrockc` that wrote this. What another found says nothing about what this
+    /// one would.
+    compiler: String,
     path: String,
     pkg_name: Option<String>,
     key: Hash,
@@ -307,17 +322,20 @@ struct Pass {
     tier1_proven: usize,
     /// The solver's version, if any obligation needed it.
     solver: Option<String>,
-    whole_program: WholeProgram,
+    /// Whether it has C exports, actors or tests, which a check of it specializes.
+    has_entries: bool,
+    /// Whether it left obligations to specialization, as they depend on types or the target.
+    left_obligations: bool,
     /// External/taint effects used by this module (for cached `(grant ...)` verification).
     used_external_effects: Vec<(String, Option<String>)>,
     /// C imports declared by this module `(rel_path, c_sym)` (for cached `(grant ...)` verification).
     used_import_c: Vec<(String, String)>,
 }
 
-crate::kernel::codec::codec_struct! {
+codec_struct! {
     Pass {
-        path, pkg_name, key, interface, seen, obligations, tier1_proven, solver, whole_program,
-        used_external_effects, used_import_c,
+        compiler, path, pkg_name, key, interface, seen, obligations, tier1_proven, solver,
+        has_entries, left_obligations, used_external_effects, used_import_c,
     }
 }
 
@@ -356,12 +374,6 @@ fn put_import_c_policy(pol: &ImportCPolicy, w: &mut Writer) {
     }
 }
 
-fn encode(v: &impl Codec) -> Vec<u8> {
-    let mut w = Writer::default();
-    v.put(&mut w);
-    w.out
-}
-
 fn encode_artifact(key: &Hash, interface: &Hash, art: &ModuleArtifact) -> Vec<u8> {
     let mut w = Writer::default();
     key.put(&mut w);
@@ -374,13 +386,12 @@ fn encode_artifact(key: &Hash, interface: &Hash, art: &ModuleArtifact) -> Vec<u8
     out
 }
 
-fn read<T: Codec>(file: &Path) -> Option<T> {
-    T::get(&mut Reader::new(&std::fs::read(file).ok()?))
-}
-
-/// One directory per module. It holds `<key>.pass`, `<key>.decls`, and `<key>.art` for each
-/// kept result, `<key>.program` for whole-program results, and the most recent pass again as
-/// `latest`.
+/// One directory per module. For each kept result it holds the pass, what importers see
+/// (`decls`), what specialization reads (`whole` and `bodies`) and all of the checked module
+/// (`art`), and again the most recent pass as `latest`. An entry module also has its whole-program results there: `program` for
+/// each kept one, in `graph` how the most recent one came about, and in `fns` the same for the
+/// most recent build with some target and flags, with the functions of the program. `out` says
+/// what these were compiled to.
 struct Store {
     dir: PathBuf,
 }
@@ -391,15 +402,16 @@ impl Store {
     }
 
     fn file(&self, path: &str, key: &Hash, kind: &str) -> PathBuf {
-        self.module_dir(path).join(format!("{}.{}", &to_hex(key)[..32], kind))
+        self.module_dir(path)
+            .join(format!("{}.{}", &to_hex(key)[..32], kind))
     }
 
     fn latest(&self, path: &str) -> Option<Pass> {
-        read(&self.module_dir(path).join("latest")).filter(|p: &Pass| p.path == path)
+        read_latest(&self.module_dir(path)).filter(|p| p.path == path)
     }
 
     fn find(&self, path: &str, key: &Hash) -> Option<Pass> {
-        read(&self.file(path, key, "pass")).filter(|p: &Pass| p.path == path && p.key == *key)
+        read_file(&self.file(path, key, "pass")).filter(|p: &Pass| p.path == path && p.key == *key)
     }
 
     fn load_artifact(&self, path: &str, key: &Hash, interface: &Hash) -> Option<ModuleArtifact> {
@@ -425,23 +437,36 @@ impl Store {
     }
 
     fn make_latest(&self, pass: &Pass) {
-        write_file_atomic(&self.module_dir(&pass.path).join("latest"), &encode(pass));
+        write_file(&self.module_dir(&pass.path).join("latest"), pass);
     }
 
-    fn save(&self, pass: &Pass, interface: &Interface, art: &ModuleArtifact) {
-        write_file_atomic(&self.file(&pass.path, &pass.key, "decls"), &encode(interface));
+    /// The declarations of a module without its bodies, and its bodies.
+    fn saved_files(&self, path: &str, key: &Hash) -> [PathBuf; 2] {
+        ["whole", "bodies"].map(|kind| self.file(path, key, kind))
+    }
+
+    fn save(&self, pass: &Pass, interface: &Interface, module: &SavedModule, art: &ModuleArtifact) {
+        write_file(&self.file(&pass.path, &pass.key, "decls"), interface);
+        let [decls, bodies] = self.saved_files(&pass.path, &pass.key);
+        module.write(&decls, &bodies);
         write_file_atomic(
             &self.file(&pass.path, &pass.key, "art"),
             &encode_artifact(&pass.key, &pass.interface, art),
         );
-        write_file_atomic(&self.file(&pass.path, &pass.key, "pass"), &encode(pass));
+        write_file(&self.file(&pass.path, &pass.key, "pass"), pass);
         self.make_latest(pass);
-        prune(&self.module_dir(&pass.path), "pass", &["pass", "decls", "art"]);
+        prune(
+            &self.module_dir(&pass.path),
+            "pass",
+            &["pass", "decls", "whole", "bodies", "art"],
+            KEPT_PER_MODULE,
+        );
     }
 
     fn forget(&self, path: &str, key: &Hash) {
-        let _ = std::fs::remove_file(self.file(path, key, "pass"));
-        let _ = std::fs::remove_file(self.file(path, key, "art"));
+        for kind in ["pass", "decls", "whole", "bodies", "art"] {
+            let _ = std::fs::remove_file(self.file(path, key, kind));
+        }
         let _ = std::fs::remove_file(self.module_dir(path).join("latest"));
     }
 
@@ -449,7 +474,7 @@ impl Store {
     fn all_latest(&self) -> Vec<Pass> {
         let dirs = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
         dirs.filter_map(|dir| {
-            let pass: Pass = read(&dir.path().join("latest"))?;
+            let pass = read_latest(&dir.path())?;
             if Path::new(&pass.path).is_file() {
                 return Some(pass);
             }
@@ -460,8 +485,12 @@ impl Store {
     }
 }
 
-/// Keep the newest `KEPT_PER_MODULE` results, going by their `kind` files.
-fn prune(dir: &Path, kind: &str, kinds: &[&str]) {
+fn read_latest(module_dir: &Path) -> Option<Pass> {
+    read_file(&module_dir.join("latest")).filter(|p: &Pass| p.compiler == COMPILER_ID)
+}
+
+/// Keep the newest results, going by their `kind` files.
+fn prune(dir: &Path, kind: &str, kinds: &[&str], kept: usize) {
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -470,7 +499,7 @@ fn prune(dir: &Path, kind: &str, kinds: &[&str]) {
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     found.sort();
-    let excess = found.len().saturating_sub(KEPT_PER_MODULE);
+    let excess = found.len().saturating_sub(kept);
     for (_, file) in &found[..excess] {
         for kind in kinds {
             let _ = std::fs::remove_file(file.with_extension(kind));
@@ -505,7 +534,9 @@ impl ModuleSet {
 
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(i, &word)| {
-            (0..64).filter(move |bit| word >> bit & 1 == 1).map(move |bit| i * 64 + bit)
+            (0..64)
+                .filter(move |bit| word >> bit & 1 == 1)
+                .map(move |bit| i * 64 + bit)
         })
     }
 }
@@ -524,6 +555,8 @@ struct Module {
     has_override: bool,
     /// Full checked artifact when freshly checked or loaded for build/test/interp/emit-artifact.
     artifact: Option<ModuleArtifact>,
+    /// Read when it is first needed.
+    saved: Option<SavedModule>,
 }
 
 #[derive(Clone, Copy)]
@@ -535,28 +568,31 @@ enum Stop {
     Unsupported,
 }
 
-/// Settings of the whole-program part of a check.
-#[derive(Clone)]
-pub struct ProgramSettings {
-    pub pointer_size: usize,
-    pub checked: bool,
-    pub max_specializations: Option<usize>,
-    pub unlimited_specializations: bool,
-}
-
 pub struct CheckReport {
     pub modules: usize,
     pub unchanged: usize,
     pub spec_fns: usize,
     pub stats: SmtStats,
+    pub spec_ms: f64,
 }
 
 pub enum EntryCheck {
     Passed(CheckReport),
-    /// Every module passed, but the program as a whole still has to be specialized. Report the
-    /// outcome with `record_program`.
+    /// Every module passed, but the program as a whole did not, or not enough was kept to tell.
+    /// The full check decides. Report the outcome with `record_program`.
     NeedsWholeProgram,
     Unsupported,
+}
+
+/// What `check_entry` is to find out besides whether the program is right.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Want {
+    Nothing,
+    /// The names of all specialized functions, in `CheckSession::spec_fns`.
+    Names,
+    /// The specialized program and the solver to name in an audit report, in
+    /// `CheckSession::program`.
+    Program,
 }
 
 #[derive(Default)]
@@ -573,10 +609,13 @@ pub struct ImporterReport {
 }
 
 /// One run of `bedrockc check`.
+/// The settings of a run that passed, and what its units asked for.
+type Recorded = (Hash, SpecGraph);
+
 pub struct CheckSession<'a> {
     entry: PathBuf,
     opts: &'a CheckOptions,
-    program: ProgramSettings,
+    spec_settings: SpecSettings<'a>,
     settings: Hash,
     solver: Option<Option<String>>,
     store: Store,
@@ -592,19 +631,35 @@ pub struct CheckSession<'a> {
     failures: Vec<(String, String)>,
     need_artifacts: bool,
     overridden: HashSet<PathBuf>,
+    pub spec_fns: Vec<Name>,
+    pub program: Option<(SpecProg, String)>,
+    /// What the next build of the program needs of this one.
+    pub saves: Saves,
+    /// Optional background read of `graph` started on the first module cache miss during `check`.
+    pending_graph: Option<Background<Option<Recorded>>>,
+    want_for_graph: Option<Want>,
     pub timings: CheckTimings,
 }
 
 impl<'a> CheckSession<'a> {
     /// None if results cannot be kept, because caching is off.
-    pub fn new(entry: &Path, opts: &'a CheckOptions, program: ProgramSettings) -> Option<Self> {
-        let store = Store { dir: opts.proof_cache_dir.as_ref()?.join("check") };
-        let settings = format!("{COMPILER_ID} {:?}", effective_settings(opts.rlimit, opts.checked_mode));
+    pub fn new(
+        entry: &Path,
+        opts: &'a CheckOptions,
+        spec_settings: SpecSettings<'a>,
+    ) -> Option<Self> {
+        let store = Store {
+            dir: opts.proof_cache_dir.as_ref()?.join("check"),
+        };
+        let settings = format!(
+            "{COMPILER_ID} {:?}",
+            effective_settings(opts.rlimit, opts.checked_mode)
+        );
         let mut loader = ModuleLoader::new(find_repo_root(entry), opts.use_expand_cache);
         Some(Self {
             entry: loader.sources.canonical(entry),
             opts,
-            program,
+            spec_settings,
             settings: sha256_bytes(settings.as_bytes()),
             solver: None,
             store,
@@ -618,14 +673,29 @@ impl<'a> CheckSession<'a> {
             failures: Vec::new(),
             need_artifacts: false,
             overridden: HashSet::new(),
+            spec_fns: Vec::new(),
+            program: None,
+            saves: Saves::default(),
+            pending_graph: None,
+            want_for_graph: None,
             timings: CheckTimings::default(),
         })
     }
 
+    pub fn entry_path(&self) -> String {
+        self.entry.to_string_lossy().to_string()
+    }
+
     /// Check the entry module and everything it imports.
-    pub fn check_entry(&mut self) -> Result<EntryCheck, String> {
+    pub fn check_entry(&mut self, want: Want) -> Result<EntryCheck, String> {
         let t0 = Instant::now();
         let entry = self.entry.clone();
+        self.want_for_graph = Some(want);
+        self.pending_graph = None;
+        let recorded = (want == Want::Program).then(|| {
+            let file = self.recorded_file(want);
+            Background::start(move || read_file::<Recorded>(&file))
+        });
         self.loader.expand_reachable(std::slice::from_ref(&entry), &HashMap::new())?;
         let mut no_store = None;
         let i = match self.visit(&entry, &mut no_store) {
@@ -662,12 +732,31 @@ impl<'a> CheckSession<'a> {
             t.elaborate_ms + t.ownership_ms + t.effects_ms + t.obligations_ms + t.smt_ms;
         t.parse_ms = (t0.elapsed().as_secs_f64() * 1000.0 - checking).max(0.0);
 
-        let program = match self.modules[i].pass.whole_program {
-            WholeProgram::Nothing => (0, SmtStats::default()),
-            _ => match read::<(usize, (usize, usize))>(&self.program_file()) {
-                Some((spec_fns, (total, tier1_proven))) => (spec_fns, reused_stats(total, tier1_proven)),
-                None => return Ok(EntryCheck::NeedsWholeProgram),
-            },
+        let t_spec = Instant::now();
+        if want == Want::Program && self.timings.smt_stats.trapped > 0 {
+            return Ok(EntryCheck::NeedsWholeProgram);
+        }
+        let left_obligations = self.modules.iter().any(|m| m.pass.left_obligations);
+        let needed = self.modules[i].pass.has_entries || left_obligations;
+        let program = if needed || want == Want::Program {
+            let stored = match want {
+                Want::Nothing => read_file(&self.program_file()),
+                Want::Names | Want::Program => None,
+            };
+            match stored {
+                Some((spec_fns, (total, tier1_proven))) => {
+                    (spec_fns, reused_stats(total, tier1_proven))
+                }
+                None => {
+                    let recorded = recorded.or_else(|| self.pending_graph.take());
+                    match self.specialize(i, want, recorded) {
+                        Some(done) => done,
+                        None => return Ok(EntryCheck::NeedsWholeProgram),
+                    }
+                }
+            }
+        } else {
+            (0, SmtStats::default())
         };
         let mut stats = self.timings.smt_stats.clone();
         stats.merge(&program.1);
@@ -676,6 +765,7 @@ impl<'a> CheckSession<'a> {
             unchanged: self.modules.iter().filter(|m| m.unchanged).count(),
             spec_fns: program.0,
             stats,
+            spec_ms: t_spec.elapsed().as_secs_f64() * 1000.0,
         }))
     }
 
@@ -697,32 +787,147 @@ impl<'a> CheckSession<'a> {
             };
             arts.push(art);
         }
-        Some((self.entry.to_string_lossy().to_string(), arts, unchanged))
+        Some((self.entry_path(), arts, unchanged))
     }
 
-    /// Where the entry's whole-program result is kept. The entry must have passed.
-    fn program_file(&mut self) -> PathBuf {
-        let solver = self.solver();
-        let entry = &self.modules[self.by_path[&*self.entry.to_string_lossy()]].pass;
+    /// Specialize the entry's program from what is kept of its modules, repeating only what may
+    /// differ from the last time. Records and returns the number of functions and the proofs.
+    /// None if that failed for any reason: a full check then finds the error to report.
+    fn specialize(
+        &mut self,
+        entry: usize,
+        want: Want,
+        recorded: Option<Background<Option<Recorded>>>,
+    ) -> Option<(usize, SmtStats)> {
+        let missing: Vec<(usize, [PathBuf; 2])> = self
+            .modules
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.saved.is_none())
+            .map(|(i, m)| (i, self.store.saved_files(&m.pass.path, &m.pass.key)))
+            .collect();
+        let loaded = in_parallel(&missing, |(_, [decls, bodies])| SavedModule::read(decls, bodies));
+        for ((i, _), saved) in missing.into_iter().zip(loaded) {
+            if saved.is_none() {
+                let Pass { path, key, .. } = &self.modules[i].pass;
+                self.store.forget(path, key);
+            }
+            self.modules[i].saved = saved;
+        }
+        if self.modules.iter().any(|m| m.saved.is_none()) {
+            return None;
+        }
+        let builds = want == Want::Program;
+        let graph_file = self.recorded_file(want);
+        let settings = self.program_settings();
+        let recorded = match recorded {
+            Some(reading) => reading.wait(),
+            None => read_file::<Recorded>(&graph_file),
+        };
+        let recorded = recorded.filter(|(with, _)| *with == settings);
+        let recorded = recorded.map(|(_, graph)| graph).unwrap_or_default();
+        let modules: Vec<&SavedModule> = self
+            .modules
+            .iter()
+            .filter_map(|m| m.saved.as_ref())
+            .collect();
+        let settings_of_run = &self.spec_settings;
+        let checked = match want {
+            Want::Program => {
+                respecialize_program(modules[entry], &modules, settings_of_run, recorded)
+                    .map(|(program, checked)| (Some(program), checked))
+            }
+            Want::Nothing | Want::Names => {
+                check_specializations(modules[entry], &modules, settings_of_run, recorded)
+                    .map(|checked| (None, checked))
+            }
+        };
+        let (program, SpecCheck { fns, stats, solver, graph }) = match checked {
+            Ok(checked) if checked.1.stats.trapped == 0 && self.timings.smt_stats.trapped == 0 => {
+                checked
+            }
+            _ => {
+                for m in self
+                    .modules
+                    .iter()
+                    .filter(|m| m.saved.as_ref().is_some_and(|s| s.text().is_none()))
+                {
+                    self.store.forget(&m.pass.path, &m.pass.key);
+                }
+                return None;
+            }
+        };
+        let graph = std::mem::ManuallyDrop::new((settings, graph));
+        self.saves.start(move || {
+            write_file(&graph_file, &*graph);
+            if builds {
+                let dir = graph_file.parent().expect("module directory");
+                prune(dir, "fns", &["fns"], KEPT_PROGRAMS);
+            }
+        });
+        if !builds {
+            self.record_program(fns.len(), &stats);
+        }
+        let spec_fns = fns.len();
+        self.spec_fns = fns;
+        self.program = program.map(|program| (program, solver));
+        Some((spec_fns, stats))
+    }
+
+    /// Everything a whole-program result depends on besides the program.
+    fn program_settings(&mut self) -> Hash {
         let mut w = Writer::default();
-        solver.put(&mut w);
-        let ProgramSettings { pointer_size, checked, max_specializations, unlimited_specializations } =
-            self.program;
+        self.settings.put(&mut w);
+        self.solver().put(&mut w);
+        let SpecSettings {
+            pointer_size,
+            checked,
+            unknown_trap,
+            proof_cache_dir: _,
+            rlimit,
+            max_specializations,
+            unlimited,
+            checking,
+        } = self.spec_settings;
+        let (eff_rlimit, eff_unknown_trap) = effective_settings(rlimit, unknown_trap);
         pointer_size.put(&mut w);
         checked.put(&mut w);
+        eff_unknown_trap.put(&mut w);
+        eff_rlimit.put(&mut w);
         max_specializations.put(&mut w);
-        unlimited_specializations.put(&mut w);
-        for limit in ["BEDROCK_MAX_SPECIALIZATIONS", "BEDROCK_MAX_TOTAL_SPECIALIZATIONS"] {
-            w.str(&std::env::var(limit).unwrap_or_default());
+        unlimited.put(&mut w);
+        checking.put(&mut w);
+        w.str(&std::env::var("BEDROCK_MAX_TOTAL_SPECIALIZATIONS").unwrap_or_default());
+        sha256_bytes(&w.out)
+    }
+
+    /// Where the graph of the entry's last program is kept: of the last one that passed, or of
+    /// the last one built with these settings.
+    fn recorded_file(&mut self, want: Want) -> PathBuf {
+        let settings = self.program_settings();
+        let entry = self.entry.to_string_lossy();
+        match want {
+            Want::Program => self.store.file(&entry, &settings, "fns"),
+            Want::Nothing | Want::Names => self.store.module_dir(&entry).join("graph"),
         }
+    }
+
+    /// Where whole-program results of the entry are kept for exactly this program and these
+    /// settings. The entry must have passed.
+    fn program_file(&mut self) -> PathBuf {
+        let settings = self.program_settings();
+        let entry = &self.modules[self.by_path[&*self.entry.to_string_lossy()]].pass;
+        let mut w = Writer::default();
+        settings.put(&mut w);
         entry.key.put(&mut w);
-        if entry.whole_program == WholeProgram::Specialize {
-            let sources: BTreeMap<&str, &Hash> =
-                self.modules.iter().map(|m| (m.pass.path.as_str(), &m.source)).collect();
-            for (path, source) in sources {
-                w.str(path);
-                source.put(&mut w);
-            }
+        let sources: BTreeMap<&str, &Hash> = self
+            .modules
+            .iter()
+            .map(|m| (m.pass.path.as_str(), &m.source))
+            .collect();
+        for (path, source) in sources {
+            w.str(path);
+            source.put(&mut w);
         }
         self.store.file(&entry.path, &sha256_bytes(&w.out), "program")
     }
@@ -731,9 +936,24 @@ impl<'a> CheckSession<'a> {
     pub fn record_program(&mut self, spec_fns: usize, stats: &SmtStats) {
         if stats.trapped == 0 {
             let file = self.program_file();
-            write_file_atomic(&file, &encode(&(spec_fns, (stats.total, stats.tier1_proven))));
-            prune(file.parent().expect("module directory"), "program", &["program"]);
+            write_file(&file, &(spec_fns, (stats.total, stats.tier1_proven)));
+            prune(
+                file.parent().expect("module directory"),
+                "program",
+                &["program"],
+                KEPT_PER_MODULE,
+            );
         }
+    }
+
+    /// Where a build of the entry keeps what it knows of its output, given everything besides
+    /// the program that this depends on. The entry must have passed.
+    pub fn output_file(&mut self, settings: &str) -> PathBuf {
+        let mut w = Writer::default();
+        self.program_settings().put(&mut w);
+        w.str(settings);
+        let entry = self.entry.to_string_lossy();
+        self.store.file(&entry, &sha256_bytes(&w.out), "out")
     }
 
     fn fail(&mut self, path: &str, error: String) -> Stop {
@@ -803,11 +1023,14 @@ impl<'a> CheckSession<'a> {
         was_expanded.put(&mut inputs);
         let owner = attempt!(self.loader.pkg_reg.owner_of_file(canon, &repo_root));
         owner.put(&mut inputs);
-        let package = owner.as_ref().and_then(|name| self.loader.pkg_reg.get(name));
+        let package = owner
+            .as_ref()
+            .and_then(|name| self.loader.pkg_reg.get(name));
         package
             .and_then(|pkg| pkg.export_transparency.get(canon).cloned())
             .put(&mut inputs);
         if let Some(pkg) = package {
+            inputs.str(&pkg.dir.to_string_lossy());
             put_effect_policy(&pkg.effect_policy, &mut inputs);
             put_import_c_policy(&pkg.import_c_policy, &mut inputs);
             inputs.uint(pkg.grants.len() as u64);
@@ -846,7 +1069,10 @@ impl<'a> CheckSession<'a> {
                     let access = if is_package {
                         ImportAccess::Internal
                     } else {
-                        attempt!(self.loader.pkg_reg.check_require_access(canon, &dep, &repo_root))
+                        attempt!(self
+                            .loader
+                            .pkg_reg
+                            .check_require_access(canon, &dep, &repo_root))
                     };
                     packages.extend(attempt!(self.loader.pkg_reg.owner_of_file(&dep, &repo_root)));
                     let i = self.visit(&dep, proof_store)?;
@@ -916,17 +1142,28 @@ impl<'a> CheckSession<'a> {
                         unchanged: true,
                         has_override: false,
                         artifact: loaded_art,
+                        saved: None,
                     });
                 }
             }
         }
 
+        if self.pending_graph.is_none()
+            && matches!(self.want_for_graph, Some(Want::Nothing | Want::Names))
+        {
+            let file = self.recorded_file(Want::Nothing);
+            self.pending_graph = Some(Background::start(move || read_file::<Recorded>(&file)));
+        }
         self.declare_modules()?;
         let loads_before = self.loader.order.len();
         attempt!(self.loader.load(canon));
         let m = &self.loader.loaded[path];
         if self.loader.order.len() != loads_before + 1 || m.direct_imports != direct {
-            debug_assert!(false, "{path}: imports {:?}, expected {direct:?}", m.direct_imports);
+            debug_assert!(
+                false,
+                "{path}: imports {:?}, expected {direct:?}",
+                m.direct_imports
+            );
             return Err(Stop::Unsupported);
         }
         let stats_before = std::mem::take(&mut self.timings.smt_stats);
@@ -997,7 +1234,9 @@ impl<'a> CheckSession<'a> {
         self.decls.add(&interface.decls);
         self.declared += 1;
 
-        let interfaces = seen.iter().map(|(path, hash)| (interface_id(path), short(hash)));
+        let interfaces = seen
+            .iter()
+            .map(|(path, hash)| (interface_id(path), short(hash)));
         let manifests = packages.iter().filter_map(|name| {
             let file = self.loader.pkg_reg.get(name)?.manifest_path.clone();
             let file = self.loader.sources.canonical(&file);
@@ -1005,6 +1244,7 @@ impl<'a> CheckSession<'a> {
             Some((manifest_id(&file.to_string_lossy()), short(text.hash())))
         });
         let pass = Pass {
+            compiler: COMPILER_ID.to_string(),
             path: path.to_string(),
             pkg_name: art.pkg_name.clone(),
             key,
@@ -1013,11 +1253,16 @@ impl<'a> CheckSession<'a> {
             obligations: stats.total,
             tier1_proven: stats.tier1_proven,
             // The checker names a solver even when it did not need one.
-            solver: art.solver_version.clone().filter(|_| stats.total > stats.tier1_proven),
-            whole_program: whole_program_work(&art),
+            solver: art
+                .solver_version
+                .clone()
+                .filter(|_| stats.total > stats.tier1_proven),
+            has_entries: !(art.exports_c.is_empty() && art.actors.is_empty() && art.tests.is_empty()),
+            left_obligations: !art.deferred_obls.is_empty(),
             used_external_effects,
             used_import_c,
         };
+        let saved = SavedModule::new(&art);
         let has_unproven = art.checked_obls.iter().any(|o| {
             matches!(
                 o.outcome,
@@ -1027,7 +1272,7 @@ impl<'a> CheckSession<'a> {
             )
         });
         if !has_override && stats.trapped == 0 && !load_order_mattered && !has_unproven {
-            self.store.save(&pass, &interface, &art);
+            self.store.save(&pass, &interface, &saved, &art);
         }
         Ok(Module {
             interface_changed: previous.is_some_and(|h| h != pass.interface),
@@ -1039,6 +1284,7 @@ impl<'a> CheckSession<'a> {
             unchanged: false,
             has_override,
             artifact: Some(art),
+            saved: Some(saved),
         })
     }
 
@@ -1047,20 +1293,24 @@ impl<'a> CheckSession<'a> {
     }
 
     fn solver(&mut self) -> Option<String> {
-        self.solver.get_or_insert_with(|| z3_version_string().ok()).clone()
+        self.solver
+            .get_or_insert_with(|| z3_version_string().ok())
+            .clone()
     }
 
     /// Give the loader and the checker the interfaces of all modules so far, in load order.
     fn declare_modules(&mut self) -> Result<(), Stop> {
         for m in &self.modules[self.declared..] {
             let file = self.store.file(&m.pass.path, &m.pass.key, "decls");
-            let found = read::<Interface>(&file).filter(|i| i.hash() == m.pass.interface);
+            let found = read_file::<Interface>(&file).filter(|i| i.hash() == m.pass.interface);
             let Some(interface) = found else {
                 self.store.forget(&m.pass.path, &m.pass.key);
                 return Err(Stop::Unsupported);
             };
             self.decls.add(&interface.decls);
-            self.loader.loaded.insert(m.pass.path.clone(), interface.into_module());
+            self.loader
+                .loaded
+                .insert(m.pass.path.clone(), interface.into_module());
         }
         self.declared = self.modules.len();
         Ok(())
@@ -1081,8 +1331,9 @@ impl<'a> CheckSession<'a> {
                 current.insert(manifest_id(&m.pass.path), (i, short(&m.source)));
             }
         }
-        let mut changed: HashSet<usize> =
-            (0..self.modules.len()).filter(|&i| self.modules[i].interface_changed).collect();
+        let mut changed: HashSet<usize> = (0..self.modules.len())
+            .filter(|&i| self.modules[i].interface_changed)
+            .collect();
         let mut known: HashSet<String> = HashSet::new();
         let mut importers: HashSet<String> = HashSet::new();
         for pass in self.store.all_latest() {
@@ -1100,7 +1351,10 @@ impl<'a> CheckSession<'a> {
         if changed.is_empty() && !all {
             return report;
         }
-        let changed: Vec<String> = changed.into_iter().map(|i| self.modules[i].pass.path.clone()).collect();
+        let changed: Vec<String> = changed
+            .into_iter()
+            .map(|i| self.modules[i].pass.path.clone())
+            .collect();
         let entry = self.entry.to_string_lossy().to_string();
         let users = self.modules_using(if all { vec![entry] } else { changed.clone() });
         if all {
@@ -1120,7 +1374,10 @@ impl<'a> CheckSession<'a> {
         for file in &importers {
             let path = file.to_string_lossy();
             if !expanded {
-                if let Err(e) = self.loader.expand_reachable(std::slice::from_ref(file), &none) {
+                if let Err(e) = self
+                    .loader
+                    .expand_reachable(std::slice::from_ref(file), &none)
+                {
                     self.stopped.insert(path.to_string(), Stop::Failed);
                     self.fail(&path, e);
                     continue;
@@ -1137,7 +1394,9 @@ impl<'a> CheckSession<'a> {
             }
         }
         report.failures = std::mem::take(&mut self.failures);
-        report.blocked = importers.len().saturating_sub(report.passed + report.failures.len());
+        report.blocked = importers
+            .len()
+            .saturating_sub(report.passed + report.failures.len());
         report
     }
 
@@ -1154,9 +1413,14 @@ impl<'a> CheckSession<'a> {
         let mut users: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
         for file in files {
             let file = self.loader.sources.canonical(&file);
-            let Some(source) = self.loader.sources.get(&file) else { continue };
+            let Some(source) = self.loader.sources.get(&file) else {
+                continue;
+            };
             let is_bedrock = |lang: &String| resolve_collection_path(lang, &repo_root).is_some();
-            let Some(outline) = source.outline().filter(|_| source.lang.as_ref().is_some_and(is_bedrock)) else {
+            let Some(outline) = source
+                .outline()
+                .filter(|_| source.lang.as_ref().is_some_and(is_bedrock))
+            else {
                 continue;
             };
             for req in self.loader.requirements(&file, outline).unwrap_or_default() {
@@ -1186,29 +1450,32 @@ impl<'a> CheckSession<'a> {
 /// Counts obligations of a reused result as found in the cache, where the check would have
 /// found their proofs.
 fn reused_stats(total: usize, tier1_proven: usize) -> SmtStats {
-    SmtStats { total, tier1_proven, tier2_cache_hits: total - tier1_proven, ..Default::default() }
-}
-
-fn whole_program_work(art: &ModuleArtifact) -> WholeProgram {
-    let has_target_sizes = |name: &str| art.deferred_obls.iter().any(|o| o.fn_name == name);
-    if !art.exports_c.is_empty() || !art.actors.is_empty() {
-        WholeProgram::Specialize
-    } else if art.fns.iter().any(|f| f.forall.is_empty() && has_target_sizes(&f.name)) {
-        WholeProgram::TargetSizes
-    } else {
-        WholeProgram::Nothing
+    SmtStats {
+        total,
+        tier1_proven,
+        tier2_cache_hits: total - tier1_proven,
+        ..Default::default()
     }
 }
 
 fn rkt_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_dir() && !name.starts_with('.') && name != "target" && name != "compiled" {
             rkt_files(&entry.path(), out);
         } else if kind.is_file() && name.ends_with(".rkt") {
             out.push(entry.path());
         }
+    }
+}
+
+/// Keep at most `KEPT_PROGRAMS` `.out` files alongside `file`, after writing `file`.
+pub fn prune_output_files(file: &Path) {
+    if let Some(dir) = file.parent() {
+        prune(dir, "out", &["out"], KEPT_PROGRAMS);
     }
 }
 
@@ -1227,11 +1494,15 @@ pub fn check_program_cached(
     let Some(mut session) = CheckSession::new(
         entry,
         opts,
-        ProgramSettings {
+        SpecSettings {
             pointer_size: 8,
             checked: false,
+            unknown_trap: false,
+            proof_cache_dir: None,
+            rlimit: opts.rlimit,
             max_specializations: None,
-            unlimited_specializations: false,
+            unlimited: false,
+            checking: false,
         },
     ) else {
         return Ok(None);

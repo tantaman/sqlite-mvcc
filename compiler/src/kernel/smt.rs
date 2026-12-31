@@ -10,11 +10,14 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::kernel::ast::{
-    AuditEntry, Ip, Ix, IxBinOp, IxCastOp, IxCmpOp, IxUnOp, NoOvfOp, Obligation, ObligationOutcome,
-    ProofTier,
+    ix_field_key, ix_var_key, AuditEntry, Ip, Ix, IxBinOp, IxCastOp, IxCmpOp, IxUnOp, NoOvfOp,
+    Obligation, ObligationOutcome, ProofTier,
 };
 use crate::sha256::sha256_hex;
 use crate::z3_ffi::{z3_version_string, Z3Verdict, Z3Worker};
+
+const COMPILER_ID: &str = env!("BEDROCKC_SOURCE_ID");
+static PROOF_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Debug, Default)]
 pub struct SmtStats {
@@ -163,7 +166,7 @@ pub fn eval_const_ix(ix: &Ix) -> Option<(u128, u32)> {
                 }
                 IxBinOp::AShr => {
                     let s = bv_signed(lv as i128, *w);
-                    let sh = (rv as u32).min(*w - 1);
+                    let sh = if rv >= (*w as u128) { *w - 1 } else { rv as u32 };
                     bv_unsigned(s >> sh, *w)
                 }
             };
@@ -4431,7 +4434,7 @@ fn canonicalize_obligation(facts: &[Ip], goal: &Ip) -> (Vec<Ip>, Ip) {
     fn canon_ix(ix: &Ix, map: &mut HashMap<String, String>, next_id: &mut usize) -> Ix {
         match ix {
             Ix::Var(n, w, s) => {
-                let cn = map.entry(n.clone()).or_insert_with(|| {
+                let cn = map.entry(ix_var_key(n)).or_insert_with(|| {
                     let id = *next_id;
                     *next_id += 1;
                     format!("v{}", id)
@@ -4439,7 +4442,7 @@ fn canonicalize_obligation(facts: &[Ip], goal: &Ip) -> (Vec<Ip>, Ip) {
                 Ix::Var(cn.clone(), *w, *s)
             }
             Ix::Field(f) => {
-                let key = format!("__fld_{}_{}", f.root, f.fields.join("_"));
+                let key = ix_field_key(f);
                 let cn = map.entry(key).or_insert_with(|| {
                     let id = *next_id;
                     *next_id += 1;
@@ -4492,11 +4495,11 @@ fn canonicalize_obligation(facts: &[Ip], goal: &Ip) -> (Vec<Ip>, Ip) {
 fn resolve_proof_cache_dir(cache_path: Option<&Path>) -> Option<PathBuf> {
     // Explicit `None` (e.g. `--no-cache` or tests) ALWAYS disables the disk proof cache.
     let p = cache_path?;
-    if p.file_name().and_then(|n| n.to_str()) == Some(".bedrock-proof-cache") || p.is_dir() {
-        Some(p.to_path_buf())
-    } else {
+    if p.is_file() || p.extension().is_some_and(|e| e == "rkt") {
         let dir = p.parent().unwrap_or_else(|| Path::new("."));
         Some(dir.join(".bedrock-proof-cache"))
+    } else {
+        Some(p.to_path_buf())
     }
 }
 
@@ -4513,11 +4516,10 @@ fn proof_cache_store(dir: Option<&Path>, key: &str) {
     let dest = proof_cache_file(d, key);
     if let Some(sub) = dest.parent() {
         if std::fs::create_dir_all(sub).is_ok() {
-            let tmp = sub.join(format!(".tmp-{}-{}", std::process::id(), &key[..8]));
-            if std::fs::write(&tmp, b"proven\n").is_ok() {
-                if std::fs::rename(&tmp, &dest).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
+            let seq = PROOF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = sub.join(format!(".tmp-{}-{}-{}", std::process::id(), seq, &key[..8]));
+            if std::fs::write(&tmp, b"proven\n").is_err() || std::fs::rename(&tmp, &dest).is_err() {
+                let _ = std::fs::remove_file(&tmp);
             }
         }
     }
@@ -4554,11 +4556,32 @@ pub fn canonical_obligation_hash(facts: &[Ip], goal: &Ip) -> String {
     sha256_hex(key_str.as_bytes())
 }
 
+/// The solver to name in a report about obligations that were all proven: its version if one of
+/// them needed it. Empty if there were none.
+pub fn solver_used(proven: &SmtStats) -> Result<String, String> {
+    if proven.total == 0 {
+        Ok(String::new())
+    } else if proven.total == proven.tier1_proven {
+        Ok(unused_solver())
+    } else {
+        z3_version_string()
+    }
+}
+
+fn unused_solver() -> String {
+    format!("{} (in-process)", crate::z3_ffi::SOLVER_NAME)
+}
+
+/// True when `solver` is the placeholder reported when Tier 1 proved everything without invoking Z3.
+pub fn is_unused_solver(solver: &str) -> bool {
+    solver == unused_solver()
+}
+
 fn make_proof_key(solver_ver: &str, rlimit: u32, facts: &[Ip], goal: &Ip) -> String {
     let (cfacts, cgoal) = canonicalize_obligation(facts, goal);
     let key_str = format!(
-        "bedrockc-proof/v2|{}|{}|{:?}|{:?}",
-        solver_ver, rlimit, cfacts, cgoal
+        "bedrockc-proof/v3|{}|{}|{}|{:?}|{:?}",
+        COMPILER_ID, solver_ver, rlimit, cfacts, cgoal
     );
     sha256_hex(key_str.as_bytes())
 }
@@ -4572,10 +4595,11 @@ pub fn discharge_obligations(
     discharge_obligations_with_store(obls, cache_path, unknown_trap, rlimit, None)
 }
 
-/// The solver's resource limit and whether an unproven obligation becomes a trap, after the
-/// environment variables that can override their defaults.
+/// The solver's resource limit and whether an unproven obligation becomes a trap.
+/// Passing `rlimit == 0` falls back to `BEDROCK_RLIMIT` or the 5,000,000 default;
+/// explicit CLI `--unknown=error` / `--rlimit` values are respected verbatim.
 pub fn effective_settings(rlimit: u32, unknown_trap: bool) -> (u32, bool) {
-    let rlimit = if rlimit == 0 || rlimit == 5_000_000 {
+    let rlimit = if rlimit == 0 {
         std::env::var("BEDROCK_RLIMIT")
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -4584,10 +4608,6 @@ pub fn effective_settings(rlimit: u32, unknown_trap: bool) -> (u32, bool) {
     } else {
         rlimit
     };
-    let unknown_trap = unknown_trap
-        || std::env::var("BEDROCK_UNKNOWN_MODE")
-            .map(|v| v.trim().eq_ignore_ascii_case("trap"))
-            .unwrap_or(false);
     (rlimit, unknown_trap)
 }
 
@@ -4997,7 +5017,7 @@ pub fn discharge_obligations_with_store(
     Ok((
         trapped_audits,
         stats,
-        solver_ver.unwrap_or_else(|| format!("{} (in-process)", crate::z3_ffi::SOLVER_NAME)),
+        solver_ver.unwrap_or_else(unused_solver),
     ))
 }
 

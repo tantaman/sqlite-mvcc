@@ -5,7 +5,8 @@
  * Tests real HTTP/1.1 TCP + Unix domain sockets against `DaemonCore` +
  * `DaemonHttpServer` + Zero-Unsafe Bedrock Protocol Layer across:
  *   1. Health/ready/CORS/metrics, HTTP smuggling, path traversal, auth scopes & ATTACH denial
- *   2. Tagged JSON values (exact INT64_MAX/MIN, >2^53, binary NUL blobs, UTF-8), named args, chunked, keep-alive
+ *   2. Tagged JSON values (exact INT64_MAX/MIN, >2^53, binary NUL blobs, UTF-8), named args, chunked, keep-alive;
+ *      every double and text exactly as SQL has it, both ways
  *   3. Interactive HTTP transactions with piggybacked ops, rotating batons, cross-worker routing & stale rejection
  *   4. Concurrent interactive SSI conflict (409 CONFLICT) & retry
  *   5. MVCC guardrails: idle-tx expiry, max_rows limit, statement timeout (504)
@@ -332,6 +333,153 @@ static void test_tagged_values_chunked_keepalive(void) {
     daemon_core_destroy(core);
 }
 
+/* The cells of the only row of an answer, as the daemon wrote them. */
+static bool only_row(const HttpResp *r, char *out, size_t cap) {
+    const char *p = r->body ? strstr(r->body, "\"rows\":[[") : NULL;
+    const char *end = p ? strstr(p, "]],\"affected_row_count\"") : NULL;
+    if (!end) return false;
+    p += strlen("\"rows\":[[");
+    if ((size_t)(end - p) >= cap) return false;
+    memcpy(out, p, (size_t)(end - p));
+    out[end - p] = '\0';
+    return true;
+}
+
+/* xorshift64: any bit pattern, so also subnormals, infinities and NaNs. */
+static uint64_t next_random(uint64_t *state) {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    return *state;
+}
+
+/* Every REAL and TEXT arrives as exactly the value SQL has, and so does an argument. */
+static void test_exact_values_over_http(void) {
+    printf("--- [2/11] Exact REAL and TEXT values: 17 digits, -0.0, infinities, text that is not UTF-8 ---\n");
+    DaemonConfig cfg;
+    daemon_config_init_defaults(&cfg);
+    cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
+    snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), ":memory:");
+    snprintf(cfg.listen_addr, sizeof(cfg.listen_addr), "127.0.0.1:0");
+    cfg.num_workers = 1;
+    cfg.quiet = true;
+
+    DaemonCore *core = daemon_core_create(&cfg);
+    char err[256] = {0};
+    DaemonHttpServer *srv = daemon_http_server_create(core, err, sizeof(err));
+    daemon_http_server_start(srv);
+    int fd = connect_tcp(daemon_http_server_bound_port(srv));
+    CHECK(fd >= 0, "connect for exact values");
+    HttpResp r;
+    char body[1024], row[1024], want[1024], msg[256];
+
+    /* An expression, its cell, and SQL that is 1 only for that exact value as ?1. */
+    static const struct { const char *sql, *cell, *same; } EXACT[] = {
+        { "0.1+0.2", "{\"type\":\"float\",\"value\":0.30000000000000004}", "?1 = 0.1+0.2 AND ?1 <> 0.3" },
+        { "1.0/3", "{\"type\":\"float\",\"value\":0.3333333333333333}", "?1 = 1.0/3" },
+        { "1.7976931348623157e308", "{\"type\":\"float\",\"value\":1.7976931348623157e+308}",
+          "?1 = 1.7976931348623157e308 AND ?1 < 9e999" },
+        { "5e-324", "{\"type\":\"float\",\"value\":4.94065645841247e-324}", "?1 = 5e-324 AND ?1 > 0" },
+        { "-0.0", "{\"type\":\"float\",\"value\":-0.0}", "?1 = 0.0" },
+        { "0.0", "{\"type\":\"float\",\"value\":0.0}", "?1 = 0.0" },
+        { "3.25", "{\"type\":\"float\",\"value\":3.25}", "?1 = 3.25" },
+        { "1e20", "{\"type\":\"float\",\"value\":1.0e+20}", "?1 = 1e20" },
+        { "9e999", "{\"type\":\"float\",\"value\":\"Infinity\"}", "?1 = 9e999" },
+        { "-9e999", "{\"type\":\"float\",\"value\":\"-Infinity\"}", "?1 = -9e999" },
+        { "CAST(x'ff' AS TEXT)", "{\"type\":\"text\",\"base64\":\"/w==\"}", "?1 = CAST(x'ff' AS TEXT) AND hex(?1) = 'FF'" },
+        { "char(0xD800)", "{\"type\":\"text\",\"base64\":\"7aCA\"}", "?1 = char(0xD800) AND hex(?1) = 'EDA080'" },
+        { "CAST(x'61c3' AS TEXT)", "{\"type\":\"text\",\"base64\":\"YcM=\"}", "hex(?1) = '61C3'" },
+        { "CAST(x'c3a900' AS TEXT)", "{\"type\":\"text\",\"value\":\"\xc3\xa9\\u0000\"}", "hex(?1) = 'C3A900'" },
+    };
+    for (size_t i = 0; i < sizeof(EXACT) / sizeof(EXACT[0]); i++) {
+        const char *type = strstr(EXACT[i].cell, "float") ? "real" : "text";
+        snprintf(body, sizeof(body), "{\"sql\":\"SELECT %s\"}", EXACT[i].sql);
+        snprintf(msg, sizeof(msg), "%s arrives exactly", EXACT[i].sql);
+        CHECK(http_req_fd(fd, "POST", "/v1/dbs/default/execute", NULL, body, true, &r) == 0 && r.status == 200
+              && only_row(&r, row, sizeof(row)) && !strcmp(row, EXACT[i].cell), msg);
+        http_resp_free(&r);
+
+        snprintf(body, sizeof(body), "{\"sql\":\"SELECT ?1, typeof(?1), %s\",\"args\":[%s]}", EXACT[i].same, EXACT[i].cell);
+        snprintf(want, sizeof(want), "%s,{\"type\":\"text\",\"value\":\"%s\"},{\"type\":\"integer\",\"value\":\"1\"}",
+                 EXACT[i].cell, type);
+        snprintf(msg, sizeof(msg), "%s is the same value as an argument", EXACT[i].sql);
+        CHECK(http_req_fd(fd, "POST", "/v1/dbs/default/execute", NULL, body, true, &r) == 0 && r.status == 200
+              && only_row(&r, row, sizeof(row)) && !strcmp(row, want), msg);
+        http_resp_free(&r);
+    }
+
+    /* A name, a message and a JSON value hold U+FFFD instead of a bad byte. */
+    static const struct { const char *sql, *has; } REPLACED[] = {
+        { "SELECT 1 AS \\\"a\xff\\\"", "{\"name\":\"a\xef\xbf\xbd\"" },
+        { "SELECT nope\xff", "no such column: nope\xef\xbf\xbd\"" },
+        { "SELECT json(CAST(x'5b22ff225d' AS TEXT))", "{\"type\":\"json\",\"value\":[\"\xef\xbf\xbd\"]}" },
+        { "SELECT ARRAY[CAST(x'ff' AS TEXT)]", "{\"type\":\"array\",\"value\":[\"\xef\xbf\xbd\"]}" },
+    };
+    for (size_t i = 0; i < sizeof(REPLACED) / sizeof(REPLACED[0]); i++) {
+        snprintf(body, sizeof(body), "{\"sql\":\"%s\"}", REPLACED[i].sql);
+        snprintf(msg, sizeof(msg), "no invalid UTF-8 in the answer to %s", REPLACED[i].sql);
+        CHECK(http_req_fd(fd, "POST", "/v1/dbs/default/execute", NULL, body, true, &r) == 0
+              && r.body && strstr(r.body, REPLACED[i].has) && !strchr(r.body, '\xff'), msg);
+        http_resp_free(&r);
+    }
+
+    static const char *const REFUSED[] = {
+        "{\"type\":\"float\",\"value\":\"NaN\"}", "{\"type\":\"float\",\"value\":\"0.5\"}",
+        "{\"type\":\"text\"}", "{\"type\":\"text\",\"base64\":\"*\"}",
+    };
+    for (size_t i = 0; i < sizeof(REFUSED) / sizeof(REFUSED[0]); i++) {
+        snprintf(body, sizeof(body), "{\"sql\":\"SELECT ?1\",\"args\":[%s]}", REFUSED[i]);
+        snprintf(msg, sizeof(msg), "%s is refused", REFUSED[i]);
+        CHECK(http_req_fd(fd, "POST", "/v1/dbs/default/execute", NULL, body, true, &r) == 0 && r.status == 400, msg);
+        http_resp_free(&r);
+    }
+
+    /* 20,000 random doubles, as arguments and back. Bit for bit, in the digits libc reads. */
+    enum { TURNS = 100, PER_TURN = 200 };
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    int changed = 0, unread = 0;
+    for (int t = 0; t < TURNS; t++) {
+        double sent[PER_TURN];
+        char *req = malloc(PER_TURN * 80 + 64), *p = req;
+        p += sprintf(p, "{\"sql\":\"SELECT ?1");
+        for (int i = 2; i <= PER_TURN; i++) p += sprintf(p, ",?%d", i);
+        p += sprintf(p, "\",\"args\":[");
+        for (int i = 0; i < PER_TURN; i++) {
+            uint64_t bits;
+            do {
+                bits = next_random(&rng);
+                /* Half of them near 1, where people's numbers are. */
+                if (i % 2) bits = (bits & 0x800fffffffffffffULL) | ((1003 + (bits >> 52) % 41) << 52);
+                memcpy(&sent[i], &bits, 8);
+            } while (sent[i] - sent[i] != 0.0);
+            p += sprintf(p, "%s{\"type\":\"float\",\"value\":%.17g}", i ? "," : "", sent[i]);
+        }
+        sprintf(p, "]}");
+        bool ok = http_req_fd(fd, "POST", "/v1/dbs/default/execute", NULL, req, true, &r) == 0 && r.status == 200;
+        const char *q = ok ? strstr(r.body, "\"rows\":[[") : NULL;
+        for (int i = 0; i < PER_TURN; i++) {
+            static const char FLOAT[] = "{\"type\":\"float\",\"value\":";
+            q = q ? strstr(q, FLOAT) : NULL;
+            if (!q) { unread++; continue; }
+            q += sizeof(FLOAT) - 1;
+            char *end = NULL;
+            double got = strtod(q, &end);
+            if (memcmp(&got, &sent[i], 8) || *end != '}') {
+                if (!changed++) fprintf(stderr, "  sent %.17g, got %.*s\n", sent[i], (int)strcspn(q, "}"), q);
+            }
+        }
+        http_resp_free(&r);
+        free(req);
+    }
+    CHECK(unread == 0, "every random double is in the answer");
+    CHECK(changed == 0, "random doubles keep all their bits");
+
+    close(fd);
+    daemon_http_server_stop(srv);
+    daemon_http_server_destroy(srv);
+    daemon_core_destroy(core);
+}
+
 /* =========================================================================
  * Test 3: Interactive HTTP Transactions, Piggybacking & Cross-Worker Batons
  * ========================================================================= */
@@ -446,6 +594,94 @@ static void test_interactive_http_batons(void) {
           "all 6 interactive rows visible after commit");
     http_resp_free(&r);
 
+    daemon_http_server_stop(srv);
+    daemon_http_server_destroy(srv);
+    daemon_core_destroy(core);
+}
+
+/* A baton from before a restart must not open the transaction of another client, even if the secret is the same. */
+static void test_baton_after_restart(void) {
+    DaemonConfig cfg;
+    daemon_config_init_defaults(&cfg);
+    cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
+    snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), ":memory:");
+    snprintf(cfg.listen_addr, sizeof(cfg.listen_addr), "127.0.0.1:0");
+    memset(cfg.baton_secret, 7, sizeof(cfg.baton_secret));
+    cfg.baton_secret_len = sizeof(cfg.baton_secret);
+    cfg.num_workers = 1;
+    cfg.quiet = true;
+
+    char old[128] = {0}, now[128] = {0}, req[256];
+    for (int start = 0; start < 2; start++) {
+        DaemonCore *core = daemon_core_create(&cfg);
+        char err[256] = {0};
+        DaemonHttpServer *srv = daemon_http_server_create(core, err, sizeof(err));
+        daemon_http_server_start(srv);
+        uint16_t port = daemon_http_server_bound_port(srv);
+        HttpResp r;
+        CHECK(http_req(port, "POST", "/v1/dbs/default/execute", NULL, "{\"sql\":\"SELECT 1\",\"begin\":true}", &r) == 0
+              && r.status == 200 && extract_json_str_field(r.body, "baton", start ? now : old, sizeof(now)),
+              "begin before and after a restart");
+        http_resp_free(&r);
+        if (start) {
+            CHECK(strcmp(old, now) != 0, "a restarted daemon gives out other batons");
+            snprintf(req, sizeof(req), "{\"baton\":\"%s\",\"sql\":\"SELECT 1\",\"commit\":true}", old);
+            CHECK(http_req(port, "POST", "/v1/dbs/default/execute", NULL, req, &r) == 0
+                  && r.status == 410 && strstr(r.body, "SESSION_EXPIRED") != NULL,
+                  "a baton from before the restart returns 410 SESSION_EXPIRED");
+            http_resp_free(&r);
+        }
+        daemon_http_server_stop(srv);
+        daemon_http_server_destroy(srv);
+        daemon_core_destroy(core);
+    }
+}
+
+/* Two connections, one for each worker, that have sent equally many requests. The first then uses
+ * the session of the second, so both requests run on one worker at the same time. */
+static void test_two_requests_on_one_worker(void) {
+    DaemonConfig cfg;
+    daemon_config_init_defaults(&cfg);
+    cfg.storage_mode = DAEMON_STORAGE_SINGLE_DB;
+    snprintf(cfg.single_db_uri, sizeof(cfg.single_db_uri), ":memory:");
+    snprintf(cfg.listen_addr, sizeof(cfg.listen_addr), "127.0.0.1:0");
+    cfg.num_workers = 2;
+    cfg.max_rows_per_stmt = 100000;
+    cfg.quiet = true;
+    DaemonCore *core = daemon_core_create(&cfg);
+    char err[256] = {0};
+    DaemonHttpServer *srv = daemon_http_server_create(core, err, sizeof(err));
+    daemon_http_server_start(srv);
+    uint16_t port = daemon_http_server_bound_port(srv);
+
+    struct timeval patience = { .tv_sec = 10 };
+    int fd[2];
+    char baton[128] = {0}, body[2][512];
+    HttpResp r;
+    for (int i = 0; i < 2; i++) {
+        fd[i] = connect_tcp(port);
+        setsockopt(fd[i], SOL_SOCKET, SO_RCVTIMEO, &patience, sizeof(patience));
+        CHECK(http_req_fd(fd[i], "POST", "/v1/dbs/default/execute", NULL, "{\"sql\":\"SELECT 1\",\"begin\":true}", true, &r) == 0
+              && extract_json_str_field(r.body, "baton", baton, sizeof(baton)), "a session on each worker");
+        http_resp_free(&r);
+    }
+#define ROWS "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 20000) SELECT x FROM c"
+    snprintf(body[0], sizeof(body[0]), "{\"baton\":\"%s\",\"sql\":\"" ROWS "\"}", baton);
+    snprintf(body[1], sizeof(body[1]), "{\"sql\":\"" ROWS "\"}");
+#undef ROWS
+    for (int i = 0; i < 2; i++) {
+        char hdr[256];
+        int n = snprintf(hdr, sizeof(hdr), "POST /v1/dbs/default/execute HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n\r\n",
+                         strlen(body[i]));
+        CHECK(write_all(fd[i], hdr, (size_t)n) && write_all(fd[i], body[i], strlen(body[i])), "send");
+        usleep(2000);
+    }
+    for (int i = 0; i < 2; i++) {
+        CHECK(read_http_response(fd[i], &r) == 0 && r.status == 200 && strstr(r.body, "\"20000\"") != NULL,
+              i ? "the worker's own request is answered" : "a request that came through another worker is answered");
+        http_resp_free(&r);
+        close(fd[i]);
+    }
     daemon_http_server_stop(srv);
     daemon_http_server_destroy(srv);
     daemon_core_destroy(core);
@@ -2339,7 +2575,10 @@ static void test_high_concurrency_fixes(void) {
 int main(void) {
     test_auth_and_security();
     test_tagged_values_chunked_keepalive();
+    test_exact_values_over_http();
     test_interactive_http_batons();
+    test_baton_after_restart();
+    test_two_requests_on_one_worker();
     test_interactive_ssi_conflict();
     test_mvcc_guardrails();
     test_multidb_datadir_unix_restart();

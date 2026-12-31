@@ -63,8 +63,10 @@
          cow-pager-read-chain-io
          cow-pager-collect-chain-pids-io!
          cow-alloc-begin-io
+         cow-alloc-page-io!
          cow-pager-write-chain-io!
          cow-pager-write-chain-at-io!
+         cow-pager-write-page-at-io!
          cow-pager-load-bnode-io
          cow-pager-load-kbnode-io
          cow-pager-load-catalog-io
@@ -101,12 +103,14 @@
          cow-alloc-begin-object-unique
          cow-alloc-sequential
          cow-alloc-page!
+         cow-alloc-page-pager!
          cow-pager-stage-chain!
          cow-pager-stage-node!
          cow-pager-drain!
          cow-pager-flush-object-seg!
          cow-pager-write-chain!
          cow-pager-write-chain-at!
+         cow-pager-write-page-at!
          ;; Node loading, catalog & durable dual-meta / object-CAS publication
          cow-pager-load-bnode
          cow-pager-load-bnode-posix
@@ -199,18 +203,15 @@
 
 ;; Hygienic OS filesystem handler macro binding `bedrock/std/sys`'s `Fs*` effects
 ;; to the audited POSIX/virtual-disk C shims in `sqlite/storage-io.rkt`.
-(define-syntax (with-sqlite-os-fs stx)
-  (syntax-case stx ()
-    [(_ body0 body ...)
-     (syntax/loc stx
-       (handle (begin body0 body ...)
-         [(FsOpen path plen)      (sqlite_io_open path plen)]
-         [(FsClose fd)            (sqlite_io_close fd)]
-         [(FsPread fd buf n off)  (sqlite_io_pread fd buf n off)]
-         [(FsPwrite fd buf n off) (sqlite_io_pwrite fd buf n off)]
-         [(FsFsync fd)            (sqlite_io_fsync fd)]
-         [(FsSize fd)             (sqlite_io_size fd)]
-         [(FsTruncate fd sz)      (sqlite_io_truncate fd sz)]))]))
+(define-syntax-rule (with-sqlite-os-fs body0 body ...)
+  (handle (begin body0 body ...)
+    [(FsOpen path plen)      (sqlite_io_open path plen)]
+    [(FsClose fd)            (sqlite_io_close fd)]
+    [(FsPread fd buf n off)  (sqlite_io_pread fd buf n off)]
+    [(FsPwrite fd buf n off) (sqlite_io_pwrite fd buf n off)]
+    [(FsFsync fd)            (sqlite_io_fsync fd)]
+    [(FsSize fd)             (sqlite_io_size fd)]
+    [(FsTruncate fd sz)      (sqlite_io_truncate fd sz)]))
 
 ;; ============================================================================
 ;; RAII Guards & Core Structs (100% Structurally `#:send`)
@@ -542,7 +543,16 @@
   [obj-next-seq   : u64]
   [obj-seg-id     : u64]
   [obj-next-page  : u64]
-  [obj-segs       : (Vec u64)])
+  [obj-segs       : (Vec u64)]
+  ;; V2 chunked persistent-queue freelist state (local-file mode only).
+  [fl-recycle-ceil : u64]
+  [fl-front-pid    : u64]
+  [fl-front-txid   : u64]
+  [fl-front-min    : u64]
+  [fl-back-pid     : u64]
+  [fl-back-txid    : u64]
+  [fl-back-min     : u64]
+  [fl-consumed     : (Vec u64)])
 
 ;; Internal option helper
 (define-union OptMetaSlot
@@ -706,8 +716,26 @@
                 (cow-check-subtree-io! cp (slice-ref cpids i) (slice-ref ctxids i) synced #t (+ depth 1))
                 (recur (+ i 1))))))))))
 
+;; Verify every unsynced V2 freelist block (`txid > synced`) along `front` or `back`.
+;; Block txids are strictly non-increasing along every immutable CoW link, so stopping
+;; as soon as `txid <= synced` verifies 100% of unsynced blocks in O(unsynced blocks).
+(define-fn (cow-check-freelist-v2-chain-io! [cp : (Ref CowPager)]
+                                            [start-pid : u64]
+                                            [start-txid : u64]
+                                            [synced : u64]) -> Unit
+  #:effects (PageDiskIO Corrupt FsPread)
+  (loop ([pid : u64 start-pid] [txid : u64 start-txid] [steps : u64 0])
+    #:invariant (<= steps 65536)
+    (when (and (>= pid 2) (> txid synced))
+      (when (>= steps 65536)
+        (perform Corrupt))
+      (let* ([raw (cow-pager-read-chain-io cp pid txid (COW_PT_FREELIST))]
+             [blk (cow-freelist-v2-decode-block raw)])
+        (recur (field blk next-pid) (field blk next-txid) (+ steps 1))))))
+
 ;; Check every page that meta `hdr` references with a txid above `synced`: the catalog and
-;; freelist chains and the changed part of every table and index tree.
+;; freelist chains (including all unsynced V2 freelist blocks) and the changed part of every
+;; table and index tree.
 (define-fn (cow-check-unsynced-io! [cp : (Ref CowPager)]
                                    [hdr : (Ref CowMetaHdr)]
                                    [synced : u64]) -> Unit
@@ -715,8 +743,11 @@
   (let ([fl-pid  (field hdr freelist-pid)]
         [fl-txid (field hdr freelist-txid)])
     (when (and (>= fl-pid 2) (> fl-txid synced))
-      (let ([_fl (cow-pager-read-chain-io cp fl-pid fl-txid (COW_PT_FREELIST))])
-        (void))))
+      (let ([raw (cow-pager-read-chain-io cp fl-pid fl-txid (COW_PT_FREELIST))])
+        (when (cow-freelist-is-v2? raw)
+          (let ([root (cow-freelist-v2-decode-root raw)])
+            (cow-check-freelist-v2-chain-io! cp (field root front-pid) (field root front-txid) synced)
+            (cow-check-freelist-v2-chain-io! cp (field root back-pid) (field root back-txid) synced))))))
   (let ([cat (cow-pager-load-catalog-io cp (field hdr catalog-pid) (field hdr catalog-txid))])
     (with-view ([ts cat -> (field tables)])
       (vec-with-slice #:types (CowCatalogTable Unit) ts
@@ -1358,18 +1389,119 @@
                   (vec-push! reusable pid)
                   (vec-push! kept (CowFreedPage pid ret))))))))))
 
+(define-fn (cow-vec-u64-reverse! [v : (Mut (Vec u64))]) -> Unit
+  (vec-with-mut-slice #:types (u64 Unit) v
+    (lambda ([s : (Mut (Slice u64 n))] [n : u64])
+      (let ([half (shr n 1)])
+        (for-index ([i half])
+          (let* ([j (-! (-! n i) 1)]
+                 [p (slice-ref s i)])
+            (slice-set! s i (slice-ref s j))
+            (slice-set! s j p)))))))
+
+(define-fn (cow-vec-u64-append-reversed! [dst : (Mut (Vec u64))] [src : (Ref (Vec u64))]) -> Unit
+  (vec-with-slice #:types (u64 Unit) src
+    (lambda ([s : (Ref (Slice u64 n))] [n : u64])
+      (loop ([rem : u64 n]) #:invariant (<= rem n)
+        (when (> rem 0)
+          (let ([idx (-! rem 1)])
+            (vec-push! dst (slice-ref s idx))
+            (recur idx)))))))
+
+(define-fn (cow-fl-chain-eligible? [pid : u64] [chain-min : u64] [recycle-ceil : u64]) -> bool
+  #:inline always
+  (and (>= pid 2)
+       (or (= chain-min 0) (< chain-min recycle-ceil))))
+
+(define-struct FlNextLink #:layout c
+  [pid  : u64]
+  [txid : u64])
+
+;; Lazily refill `alloc.reusable` from V2 `front` (popping 1 block at a time in O(1))
+;; or, if `front` has no eligible entries, reversing `back` in oldest-first order (O(1) amortized).
+(define-fn (cow-alloc-refill-io! [cp : (Ref CowPager)] [alloc : (Mut CowPageAlloc)]) -> Unit
+  #:effects (PageDiskIO FsPread)
+  (let ([ceil (field alloc fl-recycle-ceil)])
+    ;; 1. Pop from `front` until we get >= 1 reusable page or `front` is no longer eligible.
+    (loop ([steps : u64 0]) #:invariant (<= steps 65536)
+      (let ([rlen (let-view ([rv (field alloc reusable)]) (vec-len rv))]
+            [fpid (field alloc fl-front-pid)]
+            [fmin (field alloc fl-front-min)])
+        (when (and (= rlen 0) (< steps 65536) (cow-fl-chain-eligible? fpid fmin ceil))
+          (let ([ftx (field alloc fl-front-txid)])
+            (handle
+              (let* ([raw (cow-pager-read-chain-io cp fpid ftx (COW_PT_FREELIST))]
+                     [blk (cow-freelist-v2-decode-block raw)]
+                     [got (vec-new #:types (u64))])
+                (let-view #:mut ([fc (field alloc fl-consumed)])
+                  (vec-push! fc fpid))
+                (set-field! alloc fl-front-pid (field blk next-pid))
+                (set-field! alloc fl-front-txid (field blk next-txid))
+                (set-field! alloc fl-front-min (field blk next-chain-min))
+                (with-view ([es blk -> entries])
+                  (let-view #:mut ([kf (field alloc kept-freelist)])
+                    (cow-alloc-partition-freelist! es ceil got kf)))
+                (let-view #:mut ([rv (field alloc reusable)])
+                  (cow-vec-u64-append-reversed! rv got)))
+              [(Corrupt)
+               ;; Corrupt unverified block: stop walking front safely (leak until VACUUM).
+               (set-field! alloc fl-front-pid 0)
+               (set-field! alloc fl-front-txid 0)
+               (set-field! alloc fl-front-min 0)])
+            (recur (+ steps 1))))))
+    ;; 2. If `reusable` is still empty and `back` has eligible entries, walk `back` and
+    ;;    process blocks in reverse (oldest-first) order.
+    (when (and (= (let-view ([rv (field alloc reusable)]) (vec-len rv)) 0)
+               (cow-fl-chain-eligible? (field alloc fl-back-pid) (field alloc fl-back-min) ceil))
+      (let ([blks (vec-new #:types (CowFreelistV2Block))]
+            [start-pid (field alloc fl-back-pid)]
+            [start-tx  (field alloc fl-back-txid)])
+        (set-field! alloc fl-back-pid 0)
+        (set-field! alloc fl-back-txid 0)
+        (set-field! alloc fl-back-min 0)
+        (loop ([bpid : u64 start-pid] [btx : u64 start-tx] [steps : u64 0])
+          #:invariant (<= steps 65536)
+          (when (and (>= bpid 2) (< steps 65536))
+            (let ([next-pair
+                   (handle
+                     (let* ([raw (cow-pager-read-chain-io cp bpid btx (COW_PT_FREELIST))]
+                            [blk (cow-freelist-v2-decode-block raw)]
+                            [np  (field blk next-pid)]
+                            [nt  (field blk next-txid)])
+                       (let-view #:mut ([fc (field alloc fl-consumed)])
+                         (vec-push! fc bpid))
+                       (vec-push! blks blk)
+                       (FlNextLink np nt))
+                     [(Corrupt)
+                      (FlNextLink 0 0)])])
+              (recur (field next-pair pid) (field next-pair txid) (+ steps 1)))))
+        (let ([got   (vec-new #:types (u64))]
+              [nblks (vec-len blks)])
+          (loop ([rem : u64 nblks]) #:invariant (<= rem nblks)
+            (when (> rem 0)
+              (match (vec-pop! blks)
+                [(VecNone) (void)]
+                [(VecSome blk)
+                 (with-view ([es blk -> entries])
+                   (let-view #:mut ([kf (field alloc kept-freelist)])
+                     (cow-alloc-partition-freelist! es ceil got kf)))])
+              (recur (- rem 1))))
+          (let-view #:mut ([rv (field alloc reusable)])
+            (cow-vec-u64-append-reversed! rv got)))))))
+
 ;; Begin a commit-time epoch-gated page allocator (caller MUST hold `WRITER_LOCK` when shared).
 ;; Partitions the on-disk freelist at `recycle-ceil = min(min_reader_snap, anchor)`, where the
 ;; anchor is the one the current meta names (`cp.anc-meta`). A page is listed as retired at
 ;; the first txid whose tree no longer uses it (for a freelist chain, the next physical flush,
-;; see `cow-merge-retired-freelist!`), so reusing pages retired below the
-;; ceiling `c` keeps every tree from `c - 1` on intact. After a power loss each slot holds a
-;; meta from `c - 1` on: the anchor `c` was made durable by an fsync before a meta naming it
-;; was written, and that fsync also made durable the metas written just before, `c - 1` and
-;; `c`; later metas name anchor `c` or newer.
-;; `prev-txid` is no longer used.
-;;   - `retired-at < recycle-ceil`  -> immediately reusable (`reusable`)
-;;   - `retired-at >= recycle-ceil` -> kept pinned (`kept-freelist`)
+;; see `cow-flush-freelist-v2!`), so reusing pages retired below the ceiling `c` keeps every tree
+;; from `c - 1` on intact. After a power loss each slot holds a meta from `c - 1` on: the anchor
+;; `c` was made durable by an fsync before a meta naming it was written, and that fsync also made
+;; durable the metas written just before, `c - 1` and `c`; later metas name anchor `c` or newer.
+;;
+;; V2 chunked persistent-queue freelists read ONLY the 1-page V2 root here; sealed `front`/`back`
+;; blocks are skipped in O(1) when pinned (`chain-min >= recycle-ceil`) and popped lazily when
+;; reusable pages are actually needed. Legacy flat `COW_PT_FREELIST` chains are decoded and
+;; upgraded seamlessly to V2 on the next physical commit.
 (define-fn (cow-alloc-begin-io [cp : (Ref CowPager)]
                                [cur-txid : u64]
                                [prev-txid : u64]) -> CowPageAlloc
@@ -1378,38 +1510,60 @@
          [fl-txid  (atomic-load (field cp freelist-txid))]
          [np0      (atomic-load (field cp next-page-id))]
          [next-pid (if (< np0 2) 2 np0)]
-         [reusable (vec-new #:types (u64))]
-         [kept     (vec-new #:types (CowFreedPage))])
+         [shm      (field cp shm)]
+         [min-reader (if (= shm 0) cur-txid (sqlite_shm_min_reader_snap shm cur-txid))]
+         [anchor   (let-view ([am (field cp anc-meta)]) (field (cow-meta-atoms-load am) txid))]
+         [_prev    prev-txid]
+         [recycle-ceil (if (< min-reader anchor) min-reader anchor)]
+         [alloc    (CowPageAlloc (vec-new #:types (u64))
+                                 (vec-new #:types (CowFreedPage))
+                                 next-pid 0 0 0 (bytes-empty) #f 0 0 0 (vec-new #:types (u64))
+                                 recycle-ceil 0 0 0 0 0 0 (vec-new #:types (u64)))])
     (when (>= fl-pid 2)
-      (let* ([shm          (field cp shm)]
-             [min-reader   (if (= shm 0) cur-txid (sqlite_shm_min_reader_snap shm cur-txid))]
-             [anchor       (let-view ([am (field cp anc-meta)]) (field (cow-meta-atoms-load am) txid))]
-             [_prev        prev-txid]
-             [recycle-ceil (if (< min-reader anchor) min-reader anchor)]
-             [entries      (handle
-                             (let ([raw (cow-pager-read-chain-io cp fl-pid fl-txid (COW_PT_FREELIST))])
-                               (cow-freelist-decode raw))
-                             [(PageDiskIO) (perform DiskIO)]
-                             [(Corrupt)    (vec-new #:types (CowFreedPage))])])
-        (cow-alloc-partition-freelist! entries recycle-ceil reusable kept)))
+      (handle
+        (let ([raw (cow-pager-read-chain-io cp fl-pid fl-txid (COW_PT_FREELIST))])
+          (if (cow-freelist-is-v2? raw)
+              (let ([root (cow-freelist-v2-decode-root raw)])
+                (let-view #:mut ([fc (field alloc fl-consumed)])
+                  (vec-push! fc fl-pid))
+                (set-field! alloc fl-front-pid (field root front-pid))
+                (set-field! alloc fl-front-txid (field root front-txid))
+                (set-field! alloc fl-front-min (field root front-chain-min))
+                (set-field! alloc fl-back-pid (field root back-pid))
+                (set-field! alloc fl-back-txid (field root back-txid))
+                (set-field! alloc fl-back-min (field root back-chain-min))
+                (with-view ([es root -> entries])
+                  (let-view #:mut ([rv (field alloc reusable)]
+                                   [kf (field alloc kept-freelist)])
+                    (cow-alloc-partition-freelist! es recycle-ceil rv kf))))
+              (let ([entries (cow-freelist-decode raw)])
+                (let-view #:mut ([fc (field alloc fl-consumed)])
+                  (cow-pager-collect-chain-pids-io! cp fl-pid fc))
+                (let-view #:mut ([rv (field alloc reusable)]
+                                 [kf (field alloc kept-freelist)])
+                  (cow-alloc-partition-freelist! entries recycle-ceil rv kf)))))
+        [(PageDiskIO) (perform DiskIO)]
+        [(Corrupt)    (void)]))
     ;; A tree walk retires its pages in flush order. Pop them in that same
     ;; order so a later bulk load can reuse the original contiguous runs.
-    (vec-with-mut-slice #:types (u64 Unit) reusable
-      (lambda ([s : (Mut (Slice u64 n))] [n : u64])
-        (let ([half (shr n 1)])
-          (for-index ([i half])
-            (let* ([j (-! (-! n i) 1)]
-                   [p (slice-ref s i)])
-              (slice-set! s i (slice-ref s j))
-              (slice-set! s j p))))))
-    (CowPageAlloc reusable kept next-pid 0 0 0 (bytes-empty) #f 0 0 0 (vec-new #:types (u64)))))
+    (let-view #:mut ([rv (field alloc reusable)])
+      (cow-vec-u64-reverse! rv))
+    ;; If inline root entries yielded no reusable pages, refill 1 eligible block (or reverse back).
+    (when (and (= (let-view ([rv (field alloc reusable)]) (vec-len rv)) 0)
+               (or (cow-fl-chain-eligible? (field alloc fl-front-pid) (field alloc fl-front-min) recycle-ceil)
+                   (cow-fl-chain-eligible? (field alloc fl-back-pid) (field alloc fl-back-min) recycle-ceil)))
+      (handle
+        (cow-alloc-refill-io! cp alloc)
+        [(PageDiskIO) (perform DiskIO)]))
+    alloc))
 
 ;; A VACUUM pass owns a contiguous, disjoint interval. Bound the second pass
 ;; by the start of the active copy, checking before any overlapping write.
 (define-fn (cow-alloc-sequential [start : u64] [limit : u64]) -> CowPageAlloc
   (CowPageAlloc (vec-new #:types (u64)) (vec-new #:types (CowFreedPage))
                 start 0 (if (= limit 0) #x8000000000000 (cow-min-u64 limit #x8000000000000))
-                0 (bytes-with-cap 262144) #f 0 0 0 (vec-new #:types (u64))))
+                0 (bytes-with-cap 262144) #f 0 0 0 (vec-new #:types (u64))
+                0 0 0 0 0 0 0 (vec-new #:types (u64))))
 
 (define-fn (cow-mix36 [seed : u64]) -> u64
   #:ensures (<= result #x0000000FFFFFFFFF)
@@ -1446,7 +1600,8 @@
   (let* ([sq  (if (= next-seq 0) 1 next-seq)]
          [sid (cow-make-obj-seg-id cp sq)])
     (CowPageAlloc (vec-new #:types (u64)) (vec-new #:types (CowFreedPage))
-                  0 0 0 0 (bytes-with-cap 65536) #t sq sid 0 (vec-new #:types (u64)))))
+                  0 0 0 0 (bytes-with-cap 65536) #t sq sid 0 (vec-new #:types (u64))
+                  0 0 0 0 0 0 0 (vec-new #:types (u64)))))
 
 ;; Same as `cow-alloc-begin-object`, ensuring the initial `seg_id` does not collide with
 ;; any existing segment recorded in `existing-segs`.
@@ -1460,7 +1615,8 @@
                       cand
                       (recur (+ try 1)))))])
     (CowPageAlloc (vec-new #:types (u64)) (vec-new #:types (CowFreedPage))
-                  0 0 0 0 (bytes-with-cap 65536) #t sq sid 0 (vec-new #:types (u64)))))
+                  0 0 0 0 (bytes-with-cap 65536) #t sq sid 0 (vec-new #:types (u64))
+                  0 0 0 0 0 0 0 (vec-new #:types (u64)))))
 
 (define-fn (cow-alloc-begin [cp : (Ref CowPager)]
                             [cur-txid : u64]
@@ -1481,6 +1637,28 @@
          (set-field! a next-pid (+ pid 1))
          pid)])))
 
+;; Allocate one 4 KiB page ID, lazily refilling from V2 `front`/`back` freelist blocks if needed.
+(define-fn (cow-alloc-page-io! [cp : (Ref CowPager)] [a : (Mut CowPageAlloc)]) -> u64
+  #:effects (PageDiskIO FsPread)
+  (when (and (not (field a is-object))
+             (= (let-view ([rv (field a reusable)]) (vec-len rv)) 0))
+    (let ([ceil (field a fl-recycle-ceil)])
+      (when (or (cow-fl-chain-eligible? (field a fl-front-pid) (field a fl-front-min) ceil)
+                (cow-fl-chain-eligible? (field a fl-back-pid) (field a fl-back-min) ceil))
+        (cow-alloc-refill-io! cp a))))
+  (cow-alloc-page! a))
+
+(define-fn (cow-alloc-page-pager! [cp : (Ref CowPager)] [a : (Mut CowPageAlloc)]) -> u64
+  #:effects (PageDiskIO)
+  (when (and (not (field a is-object))
+             (= (let-view ([rv (field a reusable)]) (vec-len rv)) 0))
+    (let ([ceil (field a fl-recycle-ceil)])
+      (when (or (cow-fl-chain-eligible? (field a fl-front-pid) (field a fl-front-min) ceil)
+                (cow-fl-chain-eligible? (field a fl-back-pid) (field a fl-back-min) ceil))
+        (with-sqlite-os-fs
+          (cow-alloc-refill-io! cp a)))))
+  (cow-alloc-page! a))
+
 ;; Write an arbitrary-length payload as a CRC32-verified 1-or-more-page CoW chain via `FsPwrite`,
 ;; populating both backing store and `PageCache`, returning the head `PageId`.
 (define-fn (cow-pager-write-chain-io! [cp : (Ref CowPager)]
@@ -1488,12 +1666,12 @@
                                       [page-type : u8]
                                       [txid : u64]
                                       [payload : (Ref Bytes)]) -> u64
-  #:effects (PageDiskIO FsPwrite)
+  #:effects (PageDiskIO FsPread FsPwrite)
   (when (field cp read-only)
     (perform PageDiskIO))
   (let ([plen (bytes-len payload)])
     (if (<= plen 4064)
-        (let* ([pid   (cow-alloc-page! alloc)]
+        (let* ([pid   (cow-alloc-page-io! cp alloc)]
                [frame (cow-frame-pack-page page-type txid 0 payload 0 plen)]
                [cc-sh (cow-pager-get-caches cp)])
           (with-view ([cc cc-sh -> shared-deref]
@@ -1508,8 +1686,29 @@
         (let* ([npages (cow-frame-pages-needed plen)]
                [pids   (vec-with-cap #:types (u64) npages)])
           (for-index ([_k npages])
-            (vec-push! pids (cow-alloc-page! alloc)))
+            (vec-push! pids (cow-alloc-page-io! cp alloc)))
           (cow-pager-write-chain-at-io! cp pids page-type txid payload)))))
+
+;; Write a single-frame (`<= 4064` B) payload at caller-chosen page `pid` with zero Vec allocation.
+(define-fn (cow-pager-write-page-at-io! [cp : (Ref CowPager)]
+                                        [pid : u64]
+                                        [page-type : u8]
+                                        [txid : u64]
+                                        [payload : (Ref Bytes)]) -> Unit
+  #:effects (PageDiskIO FsPwrite)
+  (let ([plen (bytes-len payload)])
+    (when (or (field cp read-only) (< pid 2) (> plen 4064))
+      (perform PageDiskIO))
+    (let* ([frame (cow-frame-pack-page page-type txid 0 payload 0 plen)]
+           [cc-sh (cow-pager-get-caches cp)])
+      (with-view ([cc cc-sh -> shared-deref]
+                  [c  cc -> (field pages)]
+                  [bn cc -> (field bnodes)]
+                  [kn cc -> (field kbnodes)])
+        (page-cache-put-owned-io! c (field cp fd) pid txid frame)
+        (node-cache-invalidate! bn pid)
+        (node-cache-invalidate! kn pid))
+      (cow-atomic-inc! (field cp pages-written)))))
 
 ;; Write `payload` as a chain on the caller-chosen pages `pids` (one page per 4064-byte chunk:
 ;; `(vec-len pids)` must equal `(cow-frame-pages-needed (bytes-len payload))`), returning the head.
@@ -1642,6 +1841,15 @@
   (with-sqlite-os-fs
     (cow-pager-write-chain-at-io! cp pids page-type txid payload)))
 
+(define-fn (cow-pager-write-page-at! [cp : (Ref CowPager)]
+                                     [pid : u64]
+                                     [page-type : u8]
+                                     [txid : u64]
+                                     [payload : (Ref Bytes)]) -> Unit
+  #:effects (PageDiskIO)
+  (with-sqlite-os-fs
+    (cow-pager-write-page-at-io! cp pid page-type txid payload)))
+
 ;; Flush a contiguous run of individually checksummed frames. It can be a
 ;; new append, a run of epoch-safe recycled pages, or a VACUUM relocation.
 ;; Keep streaming writes out of the cache to avoid displacing hot pages.
@@ -1694,7 +1902,7 @@
               ;; the first allocation, so a failed relocation cannot cross it.
               (when (and (!= limit 0) (or (< start 2) (> start limit) (> np (- limit start))))
                 (perform PageDiskIO))
-              (let ([head (cow-alloc-page! alloc)])
+              (let ([head (cow-alloc-page-pager! cp alloc)])
                 (loop ([k : u64 0] [pid : u64 head]) #:invariant (<= k np)
                   (when (< k np)
                     (when (or (< pid 2) (>= pid #x8000000000000))
@@ -1702,7 +1910,7 @@
                     (unless (= pid (field alloc pending-end))
                       (cow-pager-drain! cp alloc))
                     (let* ([pt  (if (= k 0) page-type (COW_PT_OVERFLOW))]
-                           [nxt (if (< (+ k 1) np) (cow-alloc-page! alloc) 0)])
+                           [nxt (if (< (+ k 1) np) (cow-alloc-page-pager! cp alloc) 0)])
                       (let-view #:mut ([buf (field alloc pending)])
                         (cow-frame-append-page! buf pt txid nxt payload (* k 4064) 4064))
                       (set-field! alloc pending-end (+! pid 1))

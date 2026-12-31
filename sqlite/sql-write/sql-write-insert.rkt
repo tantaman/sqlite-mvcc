@@ -67,7 +67,7 @@
                  [required (!= (bitand (field targets required) (shl 1 c)) 0)]
                  [v (bv-rowbuf-get src j)] [tag (field v tag)])
             (cond
-              [(and (< j inputs) (sql-write-unchanged? tag aff required mode))
+              [(and (< j inputs) (sql-write-unchanged? tag (field v fval) aff required mode))
                (unless (= j c) (set! same #f))
                (bv-rowbuf-set! row c v)]
               [(= tag 5)

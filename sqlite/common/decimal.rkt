@@ -9,14 +9,10 @@
          decimal-float-arith? decimal-lex-number!
          ParsedDecimal parse-decimal decimal-parse-real decimal-strict-real!
          decimal-uint! decimal-format-int!
-         decimal-fmt-double decimal-fmt-g15 decimal-format-real!)
+         decimal-fmt-double decimal-fmt-g15 decimal-format-real!
+         decimal-format-real-exact! decimal-format-real-quoted!)
 
-;; Read-only `.rodata` decimal lookup tables.
-(define-const SCALE_SIGNIFICAND : (Array u64 685) (scale-significand-table))
-(define-const SCALE_TAIL        : (Array u64 685) (scale-tail-table))
-(define-const INTEGER_POW10     : (Array u64 20)  (integer-pow10-table))
-(define-const EXACT_POW10       : (Array f64 23)  (exact-pow10-table))
-(define-const DECIMAL_PAIR      : (Array u16 100) (decimal-pair-table))
+;; Read-only `.rodata` decimal lookup tables are provided by `decimal-tables.rkt`.
 
 (define-fn (decimal-finite? [d : f64]) -> bool #:inline always
   (!= (bitand (f64->bits d) #x7ff0000000000000) #x7ff0000000000000))
@@ -667,7 +663,7 @@
 (define-fn (place-point! [buf : (Mut (Slice u8 n))] [n : u64] [start : u64]
                          [point : u64] [end : u64] [alt : bool] [whole : bool]) -> Rendered
   #:inline always
-  #:requires (and (>= n 32) (>= start 2) (>= point 2) (< start end) (<= end 25))
+  #:requires (and (>= n 32) (>= start 2) (>= point 2) (< start end) (<= end 27))
   (cond
     [(<= point start)
      (slice-fill! buf point (-! start point) 48)
@@ -787,3 +783,95 @@
                                  [upper : bool]) -> u64
   (let ([used (write-real! out n d 103 15 #f #f #t upper)])
     (if (> used 0) (zext u64 used) 0)))
+
+;; Like decimal-format-real!, but the text always reads back as the same
+;; double: it has the fewest of 15, 16 or 17 significant digits that do,
+;; and -0.0 keeps its sign. Not for text that SQL sees.
+(define-fn (decimal-format-real-exact! [d : f64] [out : (Mut (Slice u8 n))] [n : u64]) -> u64
+  (if (and (= (f64->bits d) #x8000000000000000) (>= n 4))
+      (begin (store-be! u32 out 0 #x2d302e30) 4)
+      (loop ([digits : i32 15])
+        (let* ([used (write-real! out n d 103 digits #f #f #t #t)]
+               [k : u64 (if (> used 0) (min (zext u64 used) n) 0)]
+               [same (or (>= digits 17) (not (decimal-finite? d))
+                         (let-view ([text (sub-slice out 0 k)])
+                           (f= (decimal-parse-real text k) d)))])
+          (if same k (recur (+ digits 1)))))))
+
+;; hi + lo, with about 106 significant bits.
+(define-struct DoubleDouble #:layout c [hi : f64] [lo : f64])
+
+(define-fn (high-bits [x : f64]) -> f64 #:inline always
+  (bits->f64 (bitand (f64->bits x) #xfffffffffc000000)))
+
+;; a * (y + yy) after Dekker, with SQLite's order of operations.
+(define-fn (times [a : DoubleDouble] [y : f64] [yy : f64]) -> DoubleDouble
+  (let* ([x (field a hi)] [hx (high-bits x)] [tx (f- x hx)]
+         [hy (high-bits y)] [ty (f- y hy)]
+         [p (f* hx hy)] [q (f+ (f* hx ty) (f* tx hy))]
+         [c (f+ p q)]
+         [cc (f+ (f+ (f- p c) q) (f* tx ty))]
+         [cc2 (f+ (f+ (f* x yy) (f* (field a lo) y)) cc)]
+         [hi (f+ c cc2)])
+    (DoubleDouble hi (f+ (f- c hi) cc2))))
+
+;; The 18 or 19 digits that sqlite3FpDecode of SQLite 3.51 finds for d > 0,
+;; as the value sig * 10^q. Its powers of ten are not exact. Far from 1.0 the
+;; digits can belong to a neighbor of d.
+(define-struct SqliteDigits #:layout c [sig : u64] [q : i32])
+(define-fn (sqlite-digits [d : f64]) -> SqliteDigits
+  (var [r : DoubleDouble (DoubleDouble d 0.0)])
+  (var [q : i32 0])
+  (if (f> d 9.223372036854774784e18)
+      (begin
+        (while (f> (field r hi) 9.223372036854774784e118)
+          (set! q (+ q 100)) (set! r (times r 1.0e-100 -1.99918998026028836196e-117)))
+        (while (f> (field r hi) 9.223372036854774784e28)
+          (set! q (+ q 10)) (set! r (times r 1.0e-10 -3.6432197315497741579e-27)))
+        (while (f> (field r hi) 9.223372036854774784e18)
+          (set! q (+ q 1)) (set! r (times r 1.0e-1 -5.5511151231257827021e-18))))
+      (begin
+        (while (f< (field r hi) 9.223372036854774784e-83)
+          (set! q (- q 100)) (set! r (times r 1.0e100 -1.5902891109759918046e83)))
+        (while (f< (field r hi) 9.223372036854774784e7)
+          (set! q (- q 10)) (set! r (times r 1.0e10 0.0)))
+        (while (f< (field r hi) 9.22337203685477478e17)
+          (set! q (- q 1)) (set! r (times r 1.0e1 0.0)))))
+  (let ([hi (zext u64 (f64->i64 (field r hi)))] [lo (field r lo)])
+    (SqliteDigits (if (f< lo 0.0)
+                      (- hi (zext u64 (f64->i64 (f- 0.0 lo))))
+                      (+ hi (zext u64 (f64->i64 lo))))
+                  q)))
+
+;; The text of quote(d), which always reads back as d: 15 significant digits
+;; if they are enough, or else those of SQLite, or 17 if SQLite's are wrong.
+;; Infinity is a number that overflows. Returns 0 if `out` has less than 32 bytes.
+(define-fn (decimal-format-real-quoted! [d : f64] [out : (Mut (Slice u8 n))] [n : u64]) -> u64
+  (when (< n 32) (return 0))
+  (when (or (f= d 0.0) (f-nan? d)) (return (decimal-format-real! d out n #t)))
+  (let* ([a (bits->f64 (bitand (f64->bits d) #x7fffffffffffffff))] [finite (decimal-finite? d)]
+         [short (if finite (nearest-digits a #f 15 #f) (PrintDecimal 9 1 999))])
+    (when (and finite (f= (from-pair (field short sig) (- (field short exp10) 14)) a))
+      (return (decimal-format-real! d out n #t)))
+    (let* ([z (if finite (sqlite-digits a) (SqliteDigits 9 999))]
+           [good (or (not finite) (f= (from-pair (field z sig) (field z q)) a))]
+           [v (cond
+                [(not finite) short]
+                [good (PrintDecimal (field z sig) 0
+                                    (+ (field z q) (if (< (field z sig) (decimal-pow10 18)) 17 18)))]
+                [else (nearest-digits a #f 17 #f)])]
+           [end (let-view #:mut ([body (sub-slice out 8 20)])
+                  (+ 8 (unsigned-digits! body 20 (trim-significand (field v sig) 16))))])
+      (if (and (> end 8) (<= end 27))
+          (let* ([r (place-point! out n 8 9 end #f #t)] [tail (field r end)])
+            (if (<= tail 27)
+                (let* ([stop (with-exponent! out n tail 101 (field v exp10))]
+                       [start (if (f< d 0.0) (- (field r start) 1) (field r start))])
+                  (if (and (< start stop) (<= stop n))
+                      (let ([k (-! stop start)])
+                        (when (f< d 0.0) (slice-set! out start 45))
+                        (slice-move! out 0 start k)
+                        k)
+                      0))
+                0))
+          0))))

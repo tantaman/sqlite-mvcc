@@ -18,11 +18,20 @@ use std::sync::{LazyLock, Mutex};
 #[derive(Clone, Copy)]
 pub struct Name(&'static str);
 
-static INTERNED: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
+/// In several sets, so that threads seldom wait for each other.
+static INTERNED: [LazyLock<Mutex<HashSet<&'static str>>>; 64] =
+    [const { LazyLock::new(Default::default) }; 64];
+
+/// Which of the sets a string belongs to. Names tend to differ at the end.
+fn shard(s: &str) -> usize {
+    let end = &s.as_bytes()[s.len().saturating_sub(8)..];
+    let mix = |sum: usize, byte: &u8| sum.wrapping_mul(31).wrapping_add(usize::from(*byte));
+    end.iter().fold(s.len(), mix) % INTERNED.len()
+}
 
 impl Name {
     pub fn new(s: &str) -> Self {
-        let mut interned = INTERNED.lock().expect("interner lock");
+        let mut interned = INTERNED[shard(s)].lock().expect("interner lock");
         if let Some(&known) = interned.get(s) {
             return Self(known);
         }

@@ -449,53 +449,66 @@ impl ModuleLoader {
         let mut queue: Vec<PathBuf> = entries.to_vec();
         let mut need_racket: Vec<PathBuf> = Vec::new();
 
-        while let Some(p) = queue.pop() {
-            let canon = self.sources.canonical(&p);
-            if !visited.insert(canon.clone()) {
-                continue;
-            }
-            let overridden = overrides.get(&canon);
-            let file = match overridden {
-                Some(src) => Rc::new(SourceFile::from_text(&canon, src.to_string())),
-                None => match self.sources.get(&canon).filter(|f| f.is_utf8) {
-                    Some(f) => f,
-                    None => continue,
-                },
-            };
-            if file.lang.as_deref() == Some("bedrock/package") {
-                let pkg_name = self.pkg_reg.load_manifest(&canon)?;
-                if let Some(pkg) = self.pkg_reg.get(&pkg_name) {
-                    let exports = pkg.exports.iter().map(|ef| pkg.dir.join(&ef.rel_path));
-                    queue.extend(exports.filter(|p| p.is_file()));
-                }
-                continue;
-            }
-            let mut needs_racket = raw_source_needs_racket(&file.text);
-            if let Some(outline) = file.outline() {
-                needs_racket = needs_racket
-                    || needs_racket_expansion(outline, &canon, &self.repo_root, &mut self.sources);
-                for f in &outline.forms {
-                    let Some(xs) = f.as_list() else { continue };
-                    let Some("require") = xs.first().and_then(|x| x.as_sym()) else {
-                        continue;
-                    };
-                    let mut reqs = Vec::new();
-                    for spec in &xs[1..] {
-                        collect_requirements(spec, &canon, &self.repo_root, &mut reqs);
+        while !queue.is_empty() {
+            let batch = std::mem::take(&mut queue);
+            let mut to_visit: Vec<PathBuf> = Vec::with_capacity(batch.len());
+            let mut to_preload: Vec<PathBuf> = Vec::new();
+            for p in batch {
+                let canon = self.sources.canonical(&p);
+                if visited.insert(canon.clone()) {
+                    if !overrides.contains_key(&canon) && !self.sources.has(&canon) {
+                        to_preload.push(canon.clone());
                     }
-                    for req in reqs {
-                        let Requirement::Module(dep) = req else { continue };
-                        // Enforce cross-package boundaries on raw requires too (catches private
-                        // Racket macro helpers before expansion strips their `require`).
-                        self.pkg_reg.check_require_access(&canon, &dep, &self.repo_root)?;
-                        queue.push(dep);
-                    }
+                    to_visit.push(canon);
                 }
-            } else {
-                needs_racket = needs_racket || mentions_syntax(&file.text);
             }
-            if needs_racket && overridden.is_none() {
-                need_racket.push(canon);
+            if to_preload.len() >= 2 {
+                self.sources.preload_parallel(&to_preload);
+            }
+            for canon in to_visit {
+                let overridden = overrides.get(&canon);
+                let file = match overridden {
+                    Some(src) => Rc::new(SourceFile::from_text(&canon, src.to_string())),
+                    None => match self.sources.get(&canon).filter(|f| f.is_utf8) {
+                        Some(f) => f,
+                        None => continue,
+                    },
+                };
+                if file.lang.as_deref() == Some("bedrock/package") {
+                    let pkg_name = self.pkg_reg.load_manifest(&canon)?;
+                    if let Some(pkg) = self.pkg_reg.get(&pkg_name) {
+                        let exports = pkg.exports.iter().map(|ef| pkg.dir.join(&ef.rel_path));
+                        queue.extend(exports.filter(|p| p.is_file()));
+                    }
+                    continue;
+                }
+                let mut needs_racket = raw_source_needs_racket(&file.text);
+                if let Some(outline) = file.outline() {
+                    needs_racket = needs_racket
+                        || needs_racket_expansion(outline, &canon, &self.repo_root, &mut self.sources);
+                    for f in &outline.forms {
+                        let Some(xs) = f.as_list() else { continue };
+                        let Some("require") = xs.first().and_then(|x| x.as_sym()) else {
+                            continue;
+                        };
+                        let mut reqs = Vec::new();
+                        for spec in &xs[1..] {
+                            collect_requirements(spec, &canon, &self.repo_root, &mut reqs);
+                        }
+                        for req in reqs {
+                            let Requirement::Module(dep) = req else { continue };
+                            // Enforce cross-package boundaries on raw requires too (catches private
+                            // Racket macro helpers before expansion strips their `require`).
+                            self.pkg_reg.check_require_access(&canon, &dep, &self.repo_root)?;
+                            queue.push(dep);
+                        }
+                    }
+                } else {
+                    needs_racket = needs_racket || mentions_syntax(&file.text);
+                }
+                if needs_racket && overridden.is_none() {
+                    need_racket.push(canon);
+                }
             }
         }
         Ok(need_racket)
@@ -2036,6 +2049,29 @@ fn parse_module_decls(
     for a in &mp.local_actors {
         in_scope_refs.insert(a.clone(), DefRef::Actor(KRef::qualified(mod_path, a)));
     }
+    if has_bytes_sugar {
+        for (bs_form, helper_names) in [
+            ("bytes-lit", &["bytes-empty", "bytes-from-slice"][..]),
+            ("bytes-append-lit!", &["bytes-append-slice!"][..]),
+            ("bytebuf-append-lit!", &["bytebuf-append-slice!"][..]),
+            ("bytes-eq-lit?", &["bytes-len", "bytes-get"][..]),
+            ("bytes-eq-ci-lit?", &["bytes-len", "bytes-get"][..]),
+            ("bytes-match", &["bytes-len", "bytes-get"][..]),
+            ("bytes-match-ci", &["bytes-len", "bytes-get"][..]),
+            ("slice-eq-lit?", &[][..]),
+            ("slice-eq-ci-lit?", &[][..]),
+            ("slice-match", &[][..]),
+            ("slice-match-ci", &[][..]),
+        ] {
+            let mut helpers = Vec::new();
+            for &hname in helper_names {
+                if let Some(DefRef::Fn(kref)) = in_scope_refs.get(hname) {
+                    helpers.push((hname.to_string(), *kref));
+                }
+            }
+            in_scope_refs.insert(bs_form.to_string(), DefRef::BytesSugar(helpers));
+        }
+    }
     for mdef in local_macros.values_mut() {
         populate_macro_def_refs(mdef, &in_scope_refs);
     }
@@ -2515,6 +2551,10 @@ impl<'a> ModParser<'a> {
         pctx: &mut PCtx,
         loc: &Loc,
     ) -> Result<Option<Expr>, String> {
+        if let DefRef::BytesSugar(helpers) = dref {
+            let desugared = self.desugar_bytes_sugar(head, args, helpers, loc)?;
+            return self.parse_expr(&desugared, pctx).map(Some);
+        }
         if let DefRef::Local(local_fn) = dref {
             let mut pargs = Vec::with_capacity(args.len());
             for a in args {
@@ -5659,10 +5699,29 @@ impl<'a> ModParser<'a> {
         format!("__bs_{}_{}", prefix, n)
     }
 
-    fn desugar_bytes_sugar(&self, head: &str, args: &[SExpr], loc: &Loc) -> Result<SExpr, String> {
+    fn desugar_bytes_sugar(
+        &self,
+        head: &str,
+        args: &[SExpr],
+        helpers: &[(String, KRef)],
+        loc: &Loc,
+    ) -> Result<SExpr, String> {
         let sym = |s: &str, l: &Loc| SExpr {
             kind: SExprKind::Symbol(s.to_string()),
             loc: l.clone(),
+        };
+        let fn_sym = |s: &str, l: &Loc| {
+            if let Some((_, kref)) = helpers.iter().find(|(name, _)| name == s) {
+                SExpr {
+                    kind: SExprKind::ResolvedSym(s.to_string(), DefRef::Fn(*kref)),
+                    loc: l.clone(),
+                }
+            } else {
+                SExpr {
+                    kind: SExprKind::Symbol(s.to_string()),
+                    loc: l.clone(),
+                }
+            }
         };
         let int = |v: i128, l: &Loc| SExpr {
             kind: SExprKind::Int(v),
@@ -5683,7 +5742,8 @@ impl<'a> ModParser<'a> {
             }
         };
         let make_byte_check = |b_id: &SExpr, get_fn: &str, idx: usize, byte_val: u8, ci: bool, l: &Loc| -> SExpr {
-            let get_call = list(vec![sym(get_fn, l), b_id.clone(), int(idx as i128, l)], l);
+            let get_head = if get_fn == "slice-ref" { sym(get_fn, l) } else { fn_sym(get_fn, l) };
+            let get_call = list(vec![get_head, b_id.clone(), int(idx as i128, l)], l);
             if ci && ((65..=90).contains(&byte_val) || (97..=122).contains(&byte_val)) {
                 let folded = list(vec![sym("bitor", l), get_call, int(32, l)], l);
                 list(vec![sym("=", l), folded, int((byte_val | 32) as i128, l)], l)
@@ -5704,7 +5764,10 @@ impl<'a> ModParser<'a> {
             }
         };
         let with_target = |b_expr: &SExpr, build: &mut dyn FnMut(&SExpr) -> SExpr| -> SExpr {
-            if matches!(b_expr.kind, SExprKind::Symbol(_)) {
+            if matches!(
+                b_expr.kind,
+                SExprKind::Symbol(_) | SExprKind::ResolvedSym(_, DefRef::Local(_))
+            ) {
                 build(b_expr)
             } else {
                 let tmp = self.fresh_sugar_sym("bytes_val");
@@ -5732,7 +5795,7 @@ impl<'a> ModParser<'a> {
                 let bs = literal_bytes("bytes-lit", &args[0])?;
                 let n = bs.len();
                 if n == 0 {
-                    return Ok(list(vec![sym("bytes-empty", loc)], loc));
+                    return Ok(list(vec![fn_sym("bytes-empty", loc)], loc));
                 }
                 let lit_loc = &args[0].loc;
                 let sl_id = sym(&self.fresh_sugar_sym("bytes_sl"), loc);
@@ -5741,7 +5804,7 @@ impl<'a> ModParser<'a> {
                     loc,
                 );
                 let call = list(
-                    vec![sym("bytes-from-slice", loc), sl_id, int(n as i128, lit_loc)],
+                    vec![fn_sym("bytes-from-slice", loc), sl_id, int(n as i128, lit_loc)],
                     loc,
                 );
                 Ok(list(vec![sym("let-view", loc), list(vec![sl_bind], loc), call], loc))
@@ -5767,7 +5830,7 @@ impl<'a> ModParser<'a> {
                     loc,
                 );
                 let call = list(
-                    vec![sym(append_fn, loc), args[0].clone(), sl_id, int(n as i128, lit_loc)],
+                    vec![fn_sym(append_fn, loc), args[0].clone(), sl_id, int(n as i128, lit_loc)],
                     loc,
                 );
                 Ok(list(vec![sym("let-view", loc), list(vec![sl_bind], loc), call], loc))
@@ -5786,7 +5849,7 @@ impl<'a> ModParser<'a> {
                     let len_check = list(
                         vec![
                             sym("=", loc),
-                            list(vec![sym("bytes-len", loc), b_id.clone()], loc),
+                            list(vec![fn_sym("bytes-len", loc), b_id.clone()], loc),
                             int(bs.len() as i128, lit_loc),
                         ],
                         loc,
@@ -5973,7 +6036,7 @@ impl<'a> ModParser<'a> {
                     outer_cond.push(list(vec![sym("else", loc), default_e.clone()], loc));
                     let len_init = match slice_len {
                         Some(sl) => sl.clone(),
-                        None => list(vec![sym("bytes-len", loc), b_id.clone()], loc),
+                        None => list(vec![fn_sym("bytes-len", loc), b_id.clone()], loc),
                     };
                     list(
                         vec![
@@ -6360,7 +6423,7 @@ impl<'a> ModParser<'a> {
                             | "slice-match-ci"
                     )
                 {
-                    let desugared = self.desugar_bytes_sugar(head, args, loc)?;
+                    let desugared = self.desugar_bytes_sugar(head, args, &[], loc)?;
                     return self.parse_expr(&desugared, pctx);
                 }
                 if head == "with-view" {

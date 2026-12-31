@@ -13,6 +13,7 @@
          bytes-from-i64-text
          bytes-from-u64-text
          bytes-from-f64-text
+         bytes-from-f64-exact-text bytes-from-f64-quoted-text
          bytes-append-i64-text!
          bytes-append-u64-text!
          bytes-clone
@@ -455,6 +456,25 @@
          [k (bytes-with-mut-slice #:types (u64) b
               (lambda ([s : (Mut (Slice u8 n))] [n : u64])
                 (decimal-format-real! v s n #t)))])
+    (bytes-truncate! b k)
+    b))
+
+;; For values that leave the engine: SQLite's own text keeps 15 digits, which is not always
+;; the same double.
+(define-fn (bytes-from-f64-exact-text [v : f64]) -> Bytes
+  (let* ([b (bytes-zeroed 32)]
+         [k (bytes-with-mut-slice #:types (u64) b
+              (lambda ([s : (Mut (Slice u8 n))] [n : u64])
+                (decimal-format-real-exact! v s n)))])
+    (bytes-truncate! b k)
+    b))
+
+;; The text of quote(v).
+(define-fn (bytes-from-f64-quoted-text [v : f64]) -> Bytes
+  (let* ([b (bytes-zeroed 32)]
+         [k (bytes-with-mut-slice #:types (u64) b
+              (lambda ([s : (Mut (Slice u8 n))] [n : u64])
+                (decimal-format-real-quoted! v s n)))])
     (bytes-truncate! b k)
     b))
 

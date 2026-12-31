@@ -4608,7 +4608,7 @@ mod tests {
             export: true,
             params: params.into_iter().map(|(n, t)| (n.to_string(), t)).collect(),
             ret_types,
-            body,
+            body: body.into(),
             loc: loc(),
             attrs: CoreFnAttrs::default(),
         }

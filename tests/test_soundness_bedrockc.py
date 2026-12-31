@@ -1758,6 +1758,197 @@ int main(void) {
     record("7k.6 Core IR interp define-dst deterministic actor simulation passes",
            rc == 0, err[:240])
 
+    print("\n=== 8. Types With the Same Name in Different Modules ===")
+
+    def write_module(name, src):
+        with open(os.path.join(tmp, name), "w") as f:
+            f.write("#lang bedrock\n" + src)
+
+    # A proof about `(sizeof T)` for one `Item` says nothing about another module's `Item`.
+    write_module("same_view.rkt", """(provide size-of)
+(define-fn (small [n : u64]) -> u64 #:requires (<= n 8) n)
+(define-view (size-of #:forall (T) [x : (Ref T)]) -> [n : u64]
+  (yield (small (sizeof T))))
+""")
+    write_module("same_drop.rkt", """(provide Bag make-bag)
+(define-struct Bag #:forall (T) #:drop bag-drop [n : u64])
+(define-fn (small [n : u64]) -> u64 #:requires (<= n 8) n)
+(define-fn (bag-drop #:forall (T) [b : (Mut (Bag T))]) -> Unit
+  (let ([k (small (sizeof T))]) (set-field! b n k)))
+(define-fn (make-bag #:forall (T)) -> (Bag T) (Bag #:types (T) 1))
+""")
+    uses = {
+        "view": "(let ([i (Item {})]) (let-view ([n (size-of i)]) n))",
+        "drop": "(let ([b (make-bag #:types (Item))]) 1)",
+    }
+    for kind, use in uses.items():
+        for size, fields, vals in [("a", "[x : u64]", "1"), ("b", "[x : u64] [y : u64] [z : u64]", "1 2 3"), ("c", "[y : u64]", "2")]:
+            write_module(f"same_{kind}_{size}.rkt", f"""(require "same_{kind}.rkt")
+(provide use-{size})
+(define-struct Item {fields})
+(define-fn (use-{size}) -> u64 {use.format(vals)})
+""")
+        for n, (first, second) in enumerate([("a", "b"), ("b", "a")], 1):
+            check_error(tmp, f"neg_same_{kind}_{n}.rkt", f"""#lang bedrock
+(require "same_{kind}_{first}.rkt" "same_{kind}_{second}.rkt")
+(export-c (both) -> u64 (+ (use-{first}) (use-{second})))
+""", f"8{'a' if kind == 'view' else 'b'}.{n} rejects a size-dependent {kind} that is only right for one of two `Item` structs", expect_substrings=["(<= 24 8)", "T = Item"])
+        check_ok(tmp, f"pos_same_{kind}.rkt", f"""#lang bedrock
+(require "same_{kind}_a.rkt" "same_{kind}_c.rkt")
+(export-c (both) -> u64 (+ (use-a) (use-c)))
+""", f"8{'a' if kind == 'view' else 'b'}.3 accepts it for two `Item` structs it is right for", build=True)
+
+    # Each `Item` in a `Vec` is dropped by its own module's function.
+    for mod, fields, vals in [("a", "[id : u64]", "7"), ("b", "[pad : u64] [id : u64]", "0 9")]:
+        write_module(f"same_vec_{mod}.rkt", f"""(require bedrock/std/vec bedrock/unsafe)
+(provide use-{mod})
+(import-c dropped_{mod} ([id : u64]) -> Unit)
+(define-struct Item #:drop item-drop {fields})
+(define-fn (item-drop [i : (Mut Item)]) -> Unit (dropped_{mod} (field i id)))
+(define-fn (use-{mod}) -> u64
+  (let ([v (vec-new #:types (Item))])
+    (vec-push! v (Item {vals}))
+    (vec-len v)))
+""")
+    same_ok, same_o, _ = check_ok(tmp, "pos_same_vec.rkt", """#lang bedrock
+(require "same_vec_a.rkt" "same_vec_b.rkt")
+(export-c (test_same_name) -> u64 (+ (use-a) (use-b)))
+""", "8c.1 `Vec`s of two `Item` structs with different destructors build", build=True)
+    if same_ok:
+        same_drv = os.path.join(tmp, "s8c_drv.c")
+        same_bin = os.path.join(tmp, "s8c_bin")
+        with open(same_drv, "w") as f:
+            f.write("""#include <stdint.h>
+static uint64_t a, b;
+void dropped_a(uint64_t id) { a = a * 100 + id; }
+void dropped_b(uint64_t id) { b = b * 100 + id; }
+extern uint64_t test_same_name(void);
+int main(void) {
+    if (test_same_name() != 2) return 1;
+    if (a != 7) return 2;
+    if (b != 9) return 3;
+    return 0;
+}
+""")
+        rc, _, err = run_cmd(["clang", "-O2", same_drv, same_o, "-o", same_bin])
+        record("8c.2 same-name destructor driver links", rc == 0, err[:200])
+        if rc == 0:
+            rc, _, err = run_cmd([same_bin])
+            record("8c.3 each `Item` is dropped once, by its own destructor", rc == 0, f"rc={rc} {err[:200]}")
+
+    # Nothing in the source calls a `#:drop` function, so its declaration has to rule out bad calls.
+    drops = {
+        "a larger struct than the dropped one": "(define-struct K [n : u64] [m : u64])\n(define-fn (h-drop [h : (Mut K)]) -> Unit (set-field! h m 5))",
+        "a precondition nobody proves": "(define-fn (h-drop [h : (Mut H)]) -> Unit #:requires (< (field h n) 3) (set-field! h n 0))",
+        "a second parameter": "(define-fn (h-drop [h : (Mut H)] [k : u64]) -> Unit (set-field! h n k))",
+        "type parameters the struct does not have": "(define-fn (h-drop #:forall (T) [h : (Mut H)]) -> Unit (set-field! h n 0))",
+        "an `export-c` body, which would never run": "(export-c (h-drop [h : (Mut H)]) -> Unit (set-field! h n 0))",
+        "the value itself, which it could pass on to be dropped again": "(define-fn (h-drop [h : H]) -> Unit (void))",
+        "a C function, which would never run": "(require bedrock/unsafe)\n(import-c h-drop ([h : (Mut H)]) -> Unit)",
+    }
+    for n, (what, drop_fn) in enumerate(drops.items(), 1):
+        check_error(tmp, f"neg_drop_fn_{n}.rkt", f"""#lang bedrock
+(define-struct H #:drop h-drop [n : u64])
+{drop_fn}
+(export-c (go) -> u64 (let ([h (H 9)]) 1))
+""", f"8d.{n} rejects a `#:drop` function with {what}", expect_substrings=["#:drop function `h-drop` of struct `H` must be"])
+    check_error(tmp, "neg_drop_fn_order.rkt", """#lang bedrock
+(define-struct P #:forall (A B) #:drop p-drop [n : u64])
+(define-fn (p-drop #:forall (A B) [p : (Mut (P B A))]) -> Unit (set-field! p n (sizeof A)))
+""", "8d.8 rejects a `#:drop` function that swaps the struct's type parameters", expect_substrings=["(Mut (P A B))"])
+    check_ok(tmp, "pos_drop_fn.rkt", """#lang bedrock
+(define-struct P #:forall (A B) #:drop p-drop [n : u64])
+(define-fn (p-drop #:forall (X Y) [p : (Mut (P X Y))]) -> Unit (set-field! p n (sizeof X)))
+(export-c (go) -> u64 (let ([p (P #:types (u8 u64) 9)]) 1))
+""", "8d.9 accepts one with type parameters of other names", build=True)
+
+    print("\n=== 9. What Only Tests Reach ===")
+    fits = "(define-fn (fits #:forall (T) [x : (Ref T)]) -> u64 (assert (<= (sizeof T) 8)) (sizeof T))"
+    items = "(define-struct Item [x : u64])\n(define-struct Large [x : u64] [y : u64])"
+    check_error(tmp, "neg_test_only_instance.rkt", f"""#lang bedrock
+{fits}
+{items}
+(define-test large-fits (let ([l (Large 1 2)]) (= (fits l) 16)))
+""", "9.1 rejects a size-dependent assertion that is false where only a `define-test` uses it", expect_substrings=["(<= 16 8)", "(with T = Large)"])
+    check_error(tmp, "neg_test_same_name.rkt", f"""#lang bedrock
+{fits}
+{items}
+(define-test fits (let ([l (Large 1 2)]) (= (fits l) 16)))
+""", "9.2 rejects it if the test has the name of the function", expect_substrings=["(<= 16 8)", "(with T = Large)"])
+    check_error(tmp, "neg_test_twice.rkt", """#lang bedrock
+(define-test same (= 1 2))
+(define-test same (= 1 1))
+""", "9.3 rejects two tests with one name, whose results could not be told apart", expect_substrings=["already a define-test `same`"])
+    same_name = os.path.join(tmp, "pos_test_same_name.rkt")
+    with open(same_name, "w") as f:
+        f.write(f"""#lang bedrock
+{fits}
+{items}
+(define-test fits (let ([i (Item 1)]) (= (fits i) 8)))
+""")
+    rc, out, err = run_cmd([BEDROCKC, "test", same_name])
+    record("9.4 `bedrockc test` runs a test with the name of a generic function", rc == 0 and "1 passed, 0 failed" in out, err or out)
+
+    print("\n=== 10. What a Library Module Calls ===")
+    # Nothing calls these functions, and a check has to look into them all the same.
+    lib = """#lang bedrock
+(provide Tick Bag Meter apply1 fits size-of make-bag small-pair)
+(define-effect (Tick [n : u64]) -> Unit #:call)
+(define-fn (apply1 [x : u64] [f : (Fn ([a : u64]) -> u64)]) -> u64 (f x))
+(define-fn (fits #:forall (T) [x : (Ref T)]) -> u64 (assert (<= (sizeof T) 16)) (sizeof T))
+(define-view (size-of #:forall (T) [x : (Ref T)]) -> [n : u64] (yield (fits x)))
+(define-struct Bag #:forall (T) #:drop bag-drop [n : u64])
+(define-fn (bag-drop #:forall (T) [b : (Mut (Bag T))]) -> Unit
+  (begin (assert (<= (sizeof T) 16)) (set-field! b n 0)))
+(define-fn (make-bag #:forall (T)) -> (Bag T) (Bag #:types (T) 1))
+(define-struct Pair FIELDS)
+(define-fn (small-pair [n : u64]) -> u64 (let ([p (Pair ARGS)]) (bitxor n (fits p))))
+(define-actor Meter [n : u64]
+  (on (Read) -> u64 (let ([p (Pair ARGS)]) (fits p))))
+"""
+    uses = {
+        "a function": "(define-fn (use) -> u64 (let ([i (item)]) (fits i)))",
+        "one that takes a closure": "(define-fn (use [f : (Fn ([a : u64]) -> u64)]) -> u64 (let ([i (item)]) (f (fits i))))",
+        "one that makes a closure": "(define-fn (use) -> u64 (apply1 1 (lambda ([a : u64]) (let ([i (item)]) (bitxor a (fits i))))))",
+        "one that performs an effect": "(define-fn (use) -> u64 #:effects (Tick) (let ([i (item)]) (begin (perform Tick 1) (fits i))))",
+        "one that uses a view": "(define-fn (use) -> u64 (let ([i (item)]) (let-view ([n (size-of i)]) n)))",
+        "a view": "(define-view (use) -> [n : u64] (let ([i (item)]) (let-view ([s (size-of i)]) (yield s))))",
+        "one that drops a value": "(define-fn (use) -> u64 (let ([b (make-bag #:types (Item))]) 1))",
+        # These reach a function of the other module, without a call that names it.
+        "one that uses a dispatch table": "(define-dispatch-table Ops (small-pair))\n(define-fn (use) -> u64 (dispatch Ops 0 1))",
+        "one that takes a function pointer": "(define-fn (use) -> (CFn (u64) -> u64) (cfn-ref small-pair))",
+        "one that starts an actor": "(define-fn (use) -> (Actor Meter) (actor-spawn Meter 0))",
+    }
+    for n, (what, use) in enumerate(uses.items(), 1):
+        for verdict, fields, args in [("accepts", "[x : u64] [y : u64]", "1 2"), ("rejects", "[x : u64] [y : u64] [z : u64]", "1 2 3")]:
+            with open(os.path.join(tmp, f"sized_lib_{verdict}.rkt"), "w") as f:
+                f.write(lib.replace("FIELDS", fields).replace("ARGS", args))
+            source = f"""#lang bedrock
+(require "sized_lib_{verdict}.rkt")
+(provide use)
+(define-struct Item {fields})
+(define-fn (item) -> Item (Item {args}))
+{use}
+"""
+            label = f"10.{n} {verdict} {what} for a type of {8 * len(args.split())} bytes"
+            if verdict == "accepts":
+                check_ok(tmp, f"pos_library_{n}.rkt", source, label)
+            else:
+                check_error(tmp, f"neg_library_{n}.rkt", source, label, expect_substrings=["(<= 24 16)", "(with T = "])
+
+    # What the caller makes of a view has a type that only the caller knows.
+    hidden_type = """#lang bedrock
+(define-struct Item [x : u64])
+(define-fn (check-sizes #:forall (T R) [t : (Ref T)] [r : (Ref R)]) -> u64
+  (assert (<= (sizeof T) LIMIT))
+  (assert (>= (sizeof R) 8))
+  (+ (sizeof T) (sizeof R)))
+(define-view (use [n : u64]) -> [m : u64]
+  (let ([r (yield n)] [i (Item 1)]) (let ([s (check-sizes i r)]) r)))
+"""
+    check_ok(tmp, "pos_hidden_view_type.rkt", hidden_type.replace("LIMIT", "8"), "10.11 accepts a view that needs something of a type only its caller knows")
+    check_error(tmp, "neg_hidden_view_type.rkt", hidden_type.replace("LIMIT", "4"), "10.11 rejects one that also needs something false of a known type", expect_substrings=["(<= 8 4)", "T = Item"])
+
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

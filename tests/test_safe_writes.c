@@ -222,8 +222,11 @@ static void check_constraints(void) {
     CHECK(mvcc_write_check(cols, 2, true, true, false, IGNORE, &i) == 0);
     CHECK(mvcc_write_check(cols, 2, false, false, true, REPLACE, &i) == SQLITE_CONSTRAINT_NOTNULL);
     CHECK(i == 0);
-    CHECK(!mvcc_write_unchanged(SQLITE_NULL, 0, true, REPLACE));
-    CHECK(mvcc_write_unchanged(SQLITE_NULL, 0, false, REPLACE));
+    CHECK(!mvcc_write_unchanged(SQLITE_NULL, 0, 0, true, REPLACE));
+    CHECK(mvcc_write_unchanged(SQLITE_NULL, 0, 0, false, REPLACE));
+    CHECK(mvcc_write_unchanged(SQLITE_FLOAT, 0.0, 4, false, REPLACE));
+    CHECK(!mvcc_write_unchanged(SQLITE_FLOAT, -0.0, 4, false, REPLACE));
+    CHECK(mvcc_write_unchanged(SQLITE_FLOAT, -0.0, 0, false, REPLACE));
     const uint8_t s[] = {'a',0,'b'}, t[] = {'a',0,'c'};
     CHECK(!mvcc_write_equal(SQLITE_TEXT,0,0,s,3, SQLITE_TEXT,0,0,t,3));
     CHECK(!mvcc_write_equal(SQLITE_TEXT,0,0,s,3, SQLITE_BLOB,0,0,s,3));

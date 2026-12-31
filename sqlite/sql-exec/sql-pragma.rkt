@@ -6,11 +6,10 @@
 ;; Migrated from `sqlite/engine/statement.brk` (`stmt-ensure-col-meta`),
 ;; `sqlite/engine/pragma.brk` (`exec-pragma`), and `sqlite/engine/integrity.brk`.
 
-(require (for-syntax racket/base)
-         bedrock/std/vec
+(require bedrock/std/vec
          bedrock/std/cstring
          bedrock/std/optional-box
-         (only-in bedrock/std/bytes-sugar bytes-lit bytes-append-lit!)
+         (only-in bedrock/std/bytes-sugar bytes-lit bytes-append-lit! slice-eq-ci-lit?)
          "../common/bytes.rkt"
          "../storage/mvcc.rkt"
          "../storage/branch.rkt"
@@ -114,58 +113,27 @@
 (define-const PRAGMA_SHAPE_EXPLAIN_QP       : i32 16)
 
 ;; Compile-time ASCII case-insensitive equality against a string literal
-(define-syntax (slice-ci-eq-lit? stx)
-  (syntax-case stx ()
-    [(_ s n str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [len (length bs)]
-            [checks
-             (for/list ([b (in-list bs)] [i (in-naturals)])
-               (define lo (if (and (>= b 65) (<= b 90)) (+ b 32) b))
-               #`(= (ascii-lower (slice-ref s #,(datum->syntax stx i)))
-                    (trunc u8 #,(datum->syntax stx lo))))])
-       #`(and (= n #,(datum->syntax stx len))
-              #,@checks))]))
+(define-syntax-rule (slice-ci-eq-lit? s n str)
+  (slice-eq-ci-lit? s n str))
 
 ;; Compile-time push of a literal column name into `SqlStmtMeta`
-(define-syntax (meta-push-lit! stx)
-  (syntax-case stx ()
-    [(_ m str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [len (length bs)])
-       #`(let ([arr : (Array u8 #,(datum->syntax stx len)) (array-make #,@(map (lambda (b) (datum->syntax stx b)) bs))]
-               [nil : (Array u8 1) (array-make 0)])
-           (let-view ([ns (array-slice arr)] [es (array-slice nil)])
-             (let-view ([e0 (sub-slice es 0 0)])
-               (sql-stmt-meta-push! m ns #,(datum->syntax stx len) #t
-                                    e0 0 #f e0 0 #f e0 0 #f e0 0 #f)))))]))
+(define-syntax-rule (meta-push-lit! m str)
+  (let-view ([(ns len) (slice-lit str)]
+             [e0 (slice-lit "")])
+    (sql-stmt-meta-push! m ns len #t
+                         e0 0 #f e0 0 #f e0 0 #f e0 0 #f)))
 
 ;; Compile-time set column name on `SqlResultColumns`
-(define-syntax (col-set-lit! stx)
-  (syntax-case stx ()
-    [(_ cols i str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [len (length bs)])
-       #`(let ([arr : (Array u8 #,(datum->syntax stx len)) (array-make #,@(map (lambda (b) (datum->syntax stx b)) bs))])
-           (with-view #:mut ([vs cols -> values])
-             (let-view #:mut ([(cs cn) (boxed-slice-mut-view vs)])
-               (let-view ([ns (array-slice arr)])
-                 (ignore (sql-column-name! cs cn i ns #,(datum->syntax stx len) #t)))))))]))
+(define-syntax-rule (col-set-lit! cols i str)
+  (with-view #:mut ([vs cols -> values])
+    (let-view #:mut ([(cs cn) (boxed-slice-mut-view vs)])
+      (let-view ([(ns len) (slice-lit str)])
+        (ignore (sql-column-name! cs cn i ns len #t))))))
 
 ;; Compile-time text `SqlResultCell` from literal
-(define-syntax (text-cell-lit stx)
-  (syntax-case stx ()
-    [(_ str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [len (length bs)])
-       (if (= len 0)
-           #'(let ([nil : (Array u8 1) (array-make 0)])
-               (let-view ([es (array-slice nil)])
-                 (let-view ([e0 (sub-slice es 0 0)])
-                   (sql-result-copy 3 0 e0 0))))
-           #`(let ([arr : (Array u8 #,(datum->syntax stx len)) (array-make #,@(map (lambda (b) (datum->syntax stx b)) bs))])
-               (let-view ([ns (array-slice arr)])
-                 (sql-result-copy 3 0 ns #,(datum->syntax stx len))))))]))
+(define-syntax-rule (text-cell-lit str)
+  (let-view ([(ns len) (slice-lit str)])
+    (sql-result-copy 3 0 ns len)))
 
 (define-fn (ascii-lower [c : u8]) -> u8 #:inline always
   (if (and (>= c 65) (<= c 90)) (+ c 32) c))
@@ -1086,15 +1054,10 @@
   (var [row : SqlResultRow (SqlResultRow (vec-into-boxed-slice cells) rid #t)])
   (sql-results-push! rows row))
 
-(define-syntax (master-set-col-lit! stx)
-  (syntax-case stx ()
-    [(_ cs cn idx lbl lbl-n name-str aff)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'name-str)))]
-            [len (length bs)])
-       #`(let ([arr : (Array u8 #,(datum->syntax stx len)) (array-make #,@(map (lambda (b) (datum->syntax stx b)) bs))])
-           (let-view ([ns (array-slice arr)])
-             (ignore (sql-column-set! cs cn idx lbl lbl-n #t ns #,(datum->syntax stx len) #t
-                                      aff COLL_BINARY #f #f)))))]))
+(define-syntax-rule (master-set-col-lit! cs cn idx lbl lbl-n name-str aff)
+  (let-view ([(ns len) (slice-lit name-str)])
+    (ignore (sql-column-set! cs cn idx lbl lbl-n #t ns len #t
+                             aff COLL_BINARY #f #f))))
 
 (define-fn (sql-master-init-cols! [cols : (Mut SqlResultColumns)]
                                   [alias : (Ref (Slice u8 al))] [al : u64] [has-alias : bool]
@@ -1308,22 +1271,14 @@
         (let-view ([e0 (sub-slice es 0 0)])
           (sql-stmt-meta-push! out bs bn #t e0 0 #f e0 0 #f e0 0 #f e0 0 #f))))))
 
-(define-syntax (meta-push-master-col! stx)
-  (syntax-case stx ()
-    [(_ out col-str type-str)
-     (let* ([cb (bytes->list (string->bytes/utf-8 (syntax-e #'col-str)))]
-            [cl (length cb)]
-            [tb (bytes->list (string->bytes/utf-8 (syntax-e #'type-str)))]
-            [tl (length tb)])
-       #`(let ([ca : (Array u8 #,(datum->syntax stx cl)) (array-make #,@(map (lambda (b) (datum->syntax stx b)) cb))]
-               [ta : (Array u8 #,(datum->syntax stx tl)) (array-make #,@(map (lambda (b) (datum->syntax stx b)) tb))]
-               [da : (Array u8 4) (array-make 109 97 105 110)]
-               [ma : (Array u8 13) (array-make 115 113 108 105 116 101 95 109 97 115 116 101 114)])
-           (let-view ([cs (array-slice ca)] [ts (array-slice ta)]
-                      [ds (array-slice da)] [ms (array-slice ma)])
-             (sql-stmt-meta-push! out cs #,(datum->syntax stx cl) #t
-                                  ts #,(datum->syntax stx tl) #t
-                                  ds 4 #t ms 13 #t cs #,(datum->syntax stx cl) #t))))]))
+(define-syntax-rule (meta-push-master-col! out col-str type-str)
+  (let-view ([(cs cl) (slice-lit col-str)]
+             [(ts tl) (slice-lit type-str)]
+             [(ds dl) (slice-lit "main")]
+             [(ms ml) (slice-lit "sqlite_master")])
+    (sql-stmt-meta-push! out cs cl #t
+                         ts tl #t
+                         ds dl #t ms ml #t cs cl #t)))
 
 (define-fn (meta-item-name [it : (Ref SqlItem)]) -> CString
   (with-view ([al it -> alias] [ex it -> expr])

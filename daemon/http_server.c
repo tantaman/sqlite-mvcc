@@ -10,6 +10,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#include "exec_lane.h"
 #include "http_server.h"
 #include "poller.h"
 
@@ -44,6 +45,12 @@
 
 #ifndef DAEMON_DISPATCH_EXEC_LANE
 #define DAEMON_DISPATCH_EXEC_LANE 6
+#endif
+#ifndef DAEMON_DISPATCH_IVM_EVENTS_WAIT
+#define DAEMON_DISPATCH_IVM_EVENTS_WAIT 7
+#endif
+#ifndef DAEMON_DISPATCH_IVM_SUB_POLL_WAIT
+#define DAEMON_DISPATCH_IVM_SUB_POLL_WAIT 8
 #endif
 
 static int set_nonblock(int fd) {
@@ -258,7 +265,27 @@ struct DaemonHttpServer {
     BgJob            *bg_tail;
     pthread_t         bg_threads[BG_POOL_THREADS];
     size_t            bg_started;
+
+    /* Dedicated non-blocking long-poll waiter list for `GET /v1/ivm/events`. */
+    pthread_mutex_t   ivm_wait_mu;
+    struct IvmWaiter *ivm_wait_head;
+    struct IvmWaiter *ivm_wait_tail;
+    pthread_t         ivm_wait_thread;
+    bool              ivm_wait_started;
+    bool              ivm_wait_stopping;
 };
+
+typedef struct IvmWaiter {
+    uint16_t          origin_worker;
+    uint64_t          conn_id;
+    uint64_t          req_id;
+    uint64_t          after_seq;
+    uint64_t          deadline_ms;
+    bool              is_head;
+    bool              is_sub_poll;
+    char              sub_id[128];
+    struct IvmWaiter *next;
+} IvmWaiter;
 
 /* Sentinel udata tags for wake pipes and listeners in poller */
 static char g_wake_tag;
@@ -1155,6 +1182,8 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
     }
     close(fd);
 
+    /* A leader that dies while it answers leaves a part of the body. */
+    if (ok && hdr_done && has_cl && !req->is_head && len - hdr_end < content_len) ok = false;
     if (!ok || !hdr_done || status == 0) {
         free(raw);
         return bg_make_not_leader_resp(core, "Raft leader closed connection while forwarding",
@@ -1187,6 +1216,119 @@ static BgResp *forward_http_to_peer(DaemonHttpServer *srv, const char *peer_url,
 
     daemon_core_metric_add(core, DAEMON_METRIC_RAFT_FORWARDED_TOTAL, 1);
     return resp;
+}
+
+static void *ivm_waiter_main(void *arg) {
+    DaemonHttpServer *srv = (DaemonHttpServer *)arg;
+    char *json_buf = (char *)malloc(65536);
+    if (!json_buf) return NULL;
+
+    for (;;) {
+        uint64_t cur_seq = 0;
+        uint64_t cur_poke = 0;
+        daemon_exec_lane_ivm_events_state_c(&cur_seq, &cur_poke);
+        uint64_t now = daemon_now_ms();
+
+        IvmWaiter *ready = NULL;
+        IvmWaiter *ready_tail = NULL;
+        uint64_t min_wait_ms = 500;
+        bool stopping = false;
+
+        pthread_mutex_lock(&srv->ivm_wait_mu);
+        stopping = srv->ivm_wait_stopping;
+        IvmWaiter **pp = &srv->ivm_wait_head;
+        IvmWaiter *prev = NULL;
+        while (*pp) {
+            IvmWaiter *w = *pp;
+            bool is_ready = stopping || now >= w->deadline_ms;
+            if (!is_ready) {
+                if (w->is_sub_poll) {
+                    int32_t rdy = daemon_exec_lane_ivm_sub_ready_c(
+                        (const uint8_t *)w->sub_id, (uint64_t)strlen(w->sub_id));
+                    if (rdy != 0) is_ready = true;
+                } else if (cur_seq > w->after_seq) {
+                    is_ready = true;
+                }
+            }
+            if (is_ready) {
+                *pp = w->next;
+                if (srv->ivm_wait_tail == w) srv->ivm_wait_tail = prev;
+                w->next = NULL;
+                if (ready_tail) ready_tail->next = w;
+                else ready = w;
+                ready_tail = w;
+            } else {
+                uint64_t rem = w->deadline_ms - now;
+                if (rem < min_wait_ms) min_wait_ms = rem;
+                prev = w;
+                pp = &w->next;
+            }
+        }
+        pthread_mutex_unlock(&srv->ivm_wait_mu);
+
+        while (ready) {
+            IvmWaiter *w = ready;
+            ready = w->next;
+            BgResp *resp = NULL;
+            if (w->is_sub_poll) {
+                uint8_t *rp = NULL;
+                uint64_t rl = 0;
+                int32_t st = daemon_exec_lane_ivm_sub_poll_c(
+                    (const uint8_t *)w->sub_id, (uint64_t)strlen(w->sub_id), &rp, &rl);
+                if (rp && rl > 0) {
+                    if (rl < 65535) {
+                        memcpy(json_buf, rp, (size_t)rl);
+                        json_buf[rl] = '\0';
+                        daemon_exec_lane_free_c(rp, rl);
+                        resp = bg_make_json_resp(st, json_buf, false, false, w->is_head);
+                    } else {
+                        char *big = (char *)malloc((size_t)rl + 1);
+                        if (big) {
+                            memcpy(big, rp, (size_t)rl);
+                            big[rl] = '\0';
+                            daemon_exec_lane_free_c(rp, rl);
+                            resp = bg_make_json_resp(st, big, false, false, w->is_head);
+                            free(big);
+                        } else {
+                            daemon_exec_lane_free_c(rp, rl);
+                            resp = bg_make_json_resp(500, "{\"error\":\"out of memory\"}", false, false, w->is_head);
+                        }
+                    }
+                } else {
+                    if (rp) daemon_exec_lane_free_c(rp, rl);
+                    resp = bg_make_json_resp(st, "{\"frames\":[],\"revoked\":false}", false, false, w->is_head);
+                }
+            } else {
+                size_t jlen = daemon_exec_lane_ivm_events_json_c(w->after_seq, json_buf, 65536);
+                resp = bg_make_json_resp(200, jlen > 0 ? json_buf : "{\"seq\":0,\"events\":[]}",
+                                         false, false, w->is_head);
+            }
+            bg_post_resp(srv, w->origin_worker, w->conn_id, w->req_id, resp);
+            free(w);
+        }
+
+        if (stopping) break;
+        if (min_wait_ms < 1) min_wait_ms = 1;
+        daemon_exec_lane_ivm_events_wait_c(cur_seq, cur_poke, min_wait_ms);
+    }
+
+    free(json_buf);
+    return NULL;
+}
+
+static bool ivm_waiter_enqueue(DaemonHttpServer *srv, IvmWaiter *w) {
+    pthread_mutex_lock(&srv->ivm_wait_mu);
+    if (srv->ivm_wait_stopping) {
+        pthread_mutex_unlock(&srv->ivm_wait_mu);
+        return false;
+    }
+    w->next = NULL;
+    if (srv->ivm_wait_tail) srv->ivm_wait_tail->next = w;
+    else srv->ivm_wait_head = w;
+    srv->ivm_wait_tail = w;
+    pthread_mutex_unlock(&srv->ivm_wait_mu);
+    daemon_exec_lane_ivm_events_poke_c();
+    return true;
 }
 
 static void *bg_pool_main(void *arg) {
@@ -1786,6 +1928,71 @@ static int worker_process_rx(HttpWorker *hw, HttpConn *c) {
             }
             conn_queue_error(hw, c, 503, "SHUTTING_DOWN", "server unavailable", false);
             conn_flush_write(hw, c);
+        } else if (dkind == DAEMON_DISPATCH_IVM_EVENTS_WAIT) {
+            uint64_t after_seq = daemon_br_dispatch_ivm_after(dr);
+            uint64_t wait_ms   = daemon_br_dispatch_ivm_wait_ms(dr);
+            bool is_head       = (daemon_br_dispatch_is_head(dr) != 0);
+            daemon_br_dispatch_free(dr);
+
+            IvmWaiter *w = (IvmWaiter *)calloc(1, sizeof(*w));
+            if (w) {
+                w->origin_worker = hw->worker_id;
+                w->conn_id = c->conn_id;
+                w->req_id = req_id;
+                w->after_seq = after_seq;
+                w->deadline_ms = daemon_now_ms() + wait_ms;
+                w->is_head = is_head;
+                c->waiting_task = true;
+                c->pending_worker_id = hw->worker_id;
+                c->pending_req_id = req_id;
+                c->in_flight_counted = true;
+                daemon_core_metric_add(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                if (ivm_waiter_enqueue(hw->srv, w)) continue;
+                c->waiting_task = false;
+                c->in_flight_counted = false;
+                daemon_core_metric_sub(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                free(w);
+            }
+            const char *empty = "{\"seq\":0,\"events\":[]}";
+            conn_queue_response_ex(hw, c, 200, "application/json", empty, strlen(empty),
+                                   false, false, is_head, NULL);
+            conn_flush_write(hw, c);
+        } else if (dkind == DAEMON_DISPATCH_IVM_SUB_POLL_WAIT) {
+            uint64_t wait_ms = daemon_br_dispatch_ivm_wait_ms(dr);
+            bool is_head     = (daemon_br_dispatch_is_head(dr) != 0);
+            uint64_t slen    = daemon_br_dispatch_exec_ref_len(dr);
+            char sid[128]    = {0};
+            if (slen > 0) {
+                uint64_t take = slen < sizeof(sid) - 1 ? slen : sizeof(sid) - 1;
+                daemon_br_dispatch_exec_ref_copy(dr, (uint8_t *)sid, take);
+                sid[take] = '\0';
+            }
+            daemon_br_dispatch_free(dr);
+
+            IvmWaiter *w = (IvmWaiter *)calloc(1, sizeof(*w));
+            if (w) {
+                w->origin_worker = hw->worker_id;
+                w->conn_id = c->conn_id;
+                w->req_id = req_id;
+                w->deadline_ms = daemon_now_ms() + wait_ms;
+                w->is_head = is_head;
+                w->is_sub_poll = true;
+                snprintf(w->sub_id, sizeof(w->sub_id), "%s", sid);
+                c->waiting_task = true;
+                c->pending_worker_id = hw->worker_id;
+                c->pending_req_id = req_id;
+                c->in_flight_counted = true;
+                daemon_core_metric_add(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                if (ivm_waiter_enqueue(hw->srv, w)) continue;
+                c->waiting_task = false;
+                c->in_flight_counted = false;
+                daemon_core_metric_sub(core, DAEMON_METRIC_REQUESTS_IN_FLIGHT, 1);
+                free(w);
+            }
+            const char *empty = "{\"frames\":[],\"revoked\":false}";
+            conn_queue_response_ex(hw, c, 200, "application/json", empty, strlen(empty),
+                                   false, false, is_head, NULL);
+            conn_flush_write(hw, c);
         } else if (dkind == DAEMON_DISPATCH_READY_LEADER) {
             bool is_head = (daemon_br_dispatch_is_head(dr) != 0);
             daemon_br_dispatch_free(dr);
@@ -2116,7 +2323,7 @@ static void *http_worker_main(void *arg) {
  * Socket Binding & Acceptor Thread
  * ========================================================================= */
 
-static int bind_tcp_listener(const char *addr_spec, uint16_t *out_port,
+static int bind_tcp_listener(const char *addr_spec, int backlog, uint16_t *out_port,
                              char *err_buf, size_t err_cap) {
     char host[256] = "127.0.0.1";
     char port[32]  = "8080";
@@ -2167,7 +2374,7 @@ static int bind_tcp_listener(const char *addr_spec, uint16_t *out_port,
         if (fd < 0) continue;
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 512) == 0) {
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, backlog) == 0) {
             struct sockaddr_storage ss;
             socklen_t slen = sizeof(ss);
             if (getsockname(fd, (struct sockaddr *)&ss, &slen) == 0) {
@@ -2193,7 +2400,7 @@ static int bind_tcp_listener(const char *addr_spec, uint16_t *out_port,
     return fd;
 }
 
-static int bind_unix_listener(const char *path, char *err_buf, size_t err_cap) {
+static int bind_unix_listener(const char *path, int backlog, char *err_buf, size_t err_cap) {
     struct sockaddr_un sun;
     memset(&sun, 0, sizeof(sun));
     if (strlen(path) >= sizeof(sun.sun_path)) {
@@ -2208,7 +2415,7 @@ static int bind_unix_listener(const char *path, char *err_buf, size_t err_cap) {
     unlink(path);
     sun.sun_family = AF_UNIX;
     snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", path);
-    if (bind(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0 || listen(fd, 512) != 0) {
+    if (bind(fd, (struct sockaddr *)&sun, sizeof(sun)) != 0 || listen(fd, backlog) != 0) {
         snprintf(err_buf, err_cap, "bind/listen unix '%s' failed: %s", path, strerror(errno));
         close(fd);
         return -1;
@@ -2298,8 +2505,12 @@ DaemonHttpServer *daemon_http_server_create(DaemonCore *core, char *err_buf, siz
     daemon_poller_clear(&srv->accept_poller);
     srv->num_workers = core->num_workers;
 
+    int listen_backlog = (int)core->cfg.max_conns;
+    if (listen_backlog < 512) listen_backlog = 512;
+    if (listen_backlog > 4096) listen_backlog = 4096;
+
     if (core->cfg.listen_addr[0] != '\0') {
-        srv->tcp_fd = bind_tcp_listener(core->cfg.listen_addr, &srv->bound_port,
+        srv->tcp_fd = bind_tcp_listener(core->cfg.listen_addr, listen_backlog, &srv->bound_port,
                                         err_buf, err_cap);
         if (srv->tcp_fd < 0) {
             daemon_http_server_destroy(srv);
@@ -2307,7 +2518,7 @@ DaemonHttpServer *daemon_http_server_create(DaemonCore *core, char *err_buf, siz
         }
     }
     if (core->cfg.unix_path[0] != '\0') {
-        srv->unix_fd = bind_unix_listener(core->cfg.unix_path, err_buf, err_cap);
+        srv->unix_fd = bind_unix_listener(core->cfg.unix_path, listen_backlog, err_buf, err_cap);
         if (srv->unix_fd < 0) {
             daemon_http_server_destroy(srv);
             return NULL;
@@ -2349,6 +2560,9 @@ DaemonHttpServer *daemon_http_server_create(DaemonCore *core, char *err_buf, siz
         hw->srv = srv;
         hw->dw = core->workers[i];
         hw->worker_id = (uint16_t)i;
+        /* A request that carries a baton runs on the worker that owns the session, whose table
+         * of running requests has the ID alone as its key. So no two workers may use one ID. */
+        hw->next_req_id = (uint64_t)i << 48;
         hw->wake_pipe[0] = hw->wake_pipe[1] = -1;
         daemon_poller_clear(&hw->poller);
         pthread_mutex_init(&hw->inbox_mu, NULL);
@@ -2371,11 +2585,18 @@ DaemonHttpServer *daemon_http_server_create(DaemonCore *core, char *err_buf, siz
     pthread_mutex_init(&srv->bg_mu, NULL);
     pthread_cond_init(&srv->bg_cv, NULL);
     srv->bg_enabled = true;
+    pthread_mutex_init(&srv->ivm_wait_mu, NULL);
+    daemon_exec_lane_ivm_events_reset_c();
     return srv;
 }
 
 int daemon_http_server_start(DaemonHttpServer *srv) {
     if (!srv) return -1;
+    if (pthread_create(&srv->ivm_wait_thread, NULL, ivm_waiter_main, srv) != 0) {
+        daemon_http_server_stop(srv);
+        return -1;
+    }
+    srv->ivm_wait_started = true;
     if (srv->bg_enabled) {
         for (size_t i = 0; i < BG_POOL_THREADS; i++) {
             if (pthread_create(&srv->bg_threads[i], NULL, bg_pool_main, srv) != 0) {
@@ -2420,6 +2641,14 @@ void daemon_http_server_stop(DaemonHttpServer *srv) {
         pthread_join(srv->accept_thread, NULL);
         srv->accept_started = false;
     }
+    if (srv->ivm_wait_started) {
+        pthread_mutex_lock(&srv->ivm_wait_mu);
+        srv->ivm_wait_stopping = true;
+        pthread_mutex_unlock(&srv->ivm_wait_mu);
+        daemon_exec_lane_ivm_events_shutdown_c();
+        pthread_join(srv->ivm_wait_thread, NULL);
+        srv->ivm_wait_started = false;
+    }
     if (srv->bg_enabled) {
         pthread_mutex_lock(&srv->bg_mu);
         srv->bg_stopping = true;
@@ -2458,6 +2687,13 @@ void daemon_http_server_destroy(DaemonHttpServer *srv) {
         pthread_mutex_destroy(&srv->bg_mu);
         srv->bg_enabled = false;
     }
+    while (srv->ivm_wait_head) {
+        IvmWaiter *w = srv->ivm_wait_head;
+        srv->ivm_wait_head = w->next;
+        free(w);
+    }
+    srv->ivm_wait_tail = NULL;
+    pthread_mutex_destroy(&srv->ivm_wait_mu);
 
     if (srv->workers) {
         for (uint32_t i = 0; i < srv->num_workers; i++) {

@@ -11,7 +11,7 @@
 ;;     (`in-slab = 1`).
 ;;   - Every slice read is statically proven in-bounds by Z3.
 
-(require (for-syntax racket/base)
+(require bedrock/std/bytes-sugar
          "../common/bytes.rkt"
          "../common/decimal.rkt")
 
@@ -218,21 +218,6 @@
 (define-const TOK_RBRACKET : i32 159)
 
 ;; ============================================================================
-;; Compile-Time ASCII Case-Insensitive Keyword Matcher Macro
-;; ============================================================================
-
-(define-syntax (kw=? stx)
-  (syntax-case stx ()
-    [(_ s str)
-     (let* ([bs (bytes->list (string->bytes/utf-8 (syntax-e #'str)))]
-            [checks
-             (for/list ([b (in-list bs)] [i (in-naturals)])
-               (define lo (bitwise-ior b 32))
-               #`(= (bitor (slice-ref s #,(datum->syntax stx i)) (trunc u8 32))
-                    (trunc u8 #,(datum->syntax stx lo))))])
-       #`(and #,@checks))]))
-
-;; ============================================================================
 ;; Safe ASCII Classification & Hex Helper
 ;; ============================================================================
 
@@ -261,154 +246,45 @@
 ;; ============================================================================
 
 (define-fn (sql-lookup-keyword [s : (Ref (Slice u8 n))] [n : u64]) -> i32
-  (cond
-    [(= n 2)
-     (when (kw=? s "AS") (return TOK_AS))
-     (when (kw=? s "ON") (return TOK_ON))
-     (when (kw=? s "BY") (return TOK_BY))
-     (when (kw=? s "OR") (return TOK_OR))
-     (when (kw=? s "IF") (return TOK_IF))
-     (when (kw=? s "IS") (return TOK_IS))
-     (when (kw=? s "IN") (return TOK_IN))
-     (when (kw=? s "TO") (return TOK_TO))
-     (when (kw=? s "DO") (return TOK_DO))
-     (when (kw=? s "OF") (return TOK_OF))
-     TOK_IDENT]
-    [(= n 3)
-     (when (kw=? s "ALL") (return TOK_ALL))
-     (when (kw=? s "ASC") (return TOK_ASC))
-     (when (kw=? s "SET") (return TOK_SET))
-     (when (kw=? s "ADD") (return TOK_ADD))
-     (when (kw=? s "NOT") (return TOK_NOT))
-     (when (kw=? s "KEY") (return TOK_KEY))
-     (when (kw=? s "AND") (return TOK_AND))
-     (when (kw=? s "END") (return TOK_END))
-     (when (kw=? s "ROW") (return TOK_ROW))
-     (when (kw=? s "FOR") (return TOK_FOR))
-     TOK_IDENT]
-    [(= n 4)
-     (when (kw=? s "FROM") (return TOK_FROM))
-     (when (kw=? s "JOIN") (return TOK_JOIN))
-     (when (kw=? s "LEFT") (return TOK_LEFT))
-     (when (kw=? s "DESC") (return TOK_DESC))
-     (when (kw=? s "LAST") (return TOK_LAST))
-     (when (kw=? s "WITH") (return TOK_WITH))
-     (when (kw=? s "INTO") (return TOK_INTO))
-     (when (kw=? s "DROP") (return TOK_DROP))
-     (when (kw=? s "NULL") (return TOK_NULL))
-     (when (kw=? s "LIKE") (return TOK_LIKE))
-     (when (kw=? s "GLOB") (return TOK_GLOB))
-     (when (kw=? s "CASE") (return TOK_CASE))
-     (when (kw=? s "WHEN") (return TOK_WHEN))
-     (when (kw=? s "THEN") (return TOK_THEN))
-     (when (kw=? s "ELSE") (return TOK_ELSE))
-     (when (kw=? s "CAST") (return TOK_CAST))
-     (when (kw=? s "TRUE") (return TOK_TRUE))
-     (when (kw=? s "PLAN") (return TOK_PLAN))
-     (when (kw=? s "OVER") (return TOK_OVER))
-     (when (kw=? s "ROWS") (return TOK_ROWS))
-     (when (kw=? s "EACH") (return TOK_EACH))
-     (when (kw=? s "FAIL") (return TOK_FAIL))
-     (when (kw=? s "TEMP") (return TOK_TEMP))
-     (when (kw=? s "VIEW") (return TOK_VIEW))
-     TOK_IDENT]
-    [(= n 5)
-     (when (kw=? s "WHERE") (return TOK_WHERE))
-     (when (kw=? s "INNER") (return TOK_INNER))
-     (when (kw=? s "OUTER") (return TOK_OUTER))
-     (when (kw=? s "CROSS") (return TOK_CROSS))
-     (when (kw=? s "USING") (return TOK_USING))
-     (when (kw=? s "GROUP") (return TOK_GROUP))
-     (when (kw=? s "ORDER") (return TOK_ORDER))
-     (when (kw=? s "NULLS") (return TOK_NULLS))
-     (when (kw=? s "FIRST") (return TOK_FIRST))
-     (when (kw=? s "LIMIT") (return TOK_LIMIT))
-     (when (kw=? s "UNION") (return TOK_UNION))
-     (when (kw=? s "ABORT") (return TOK_ABORT))
-     (when (kw=? s "TABLE") (return TOK_TABLE))
-     (when (kw=? s "ALTER") (return TOK_ALTER))
-     (when (kw=? s "INDEX") (return TOK_INDEX))
-     (when (kw=? s "CHECK") (return TOK_CHECK))
-     (when (kw=? s "FALSE") (return TOK_FALSE))
-     (when (kw=? s "BEGIN") (return TOK_BEGIN))
-     (when (kw=? s "QUERY") (return TOK_QUERY))
-     (when (kw=? s "RANGE") (return TOK_RANGE))
-     (when (kw=? s "AFTER") (return TOK_AFTER))
-     (when (kw=? s "RAISE") (return TOK_RAISE))
-     TOK_IDENT]
-    [(= n 6)
-     (when (kw=? s "SELECT") (return TOK_SELECT))
-     (when (kw=? s "HAVING") (return TOK_HAVING))
-     (when (kw=? s "OFFSET") (return TOK_OFFSET))
-     (when (kw=? s "EXCEPT") (return TOK_EXCEPT))
-     (when (kw=? s "INSERT") (return TOK_INSERT))
-     (when (kw=? s "VALUES") (return TOK_VALUES))
-     (when (kw=? s "IGNORE") (return TOK_IGNORE))
-     (when (kw=? s "UPDATE") (return TOK_UPDATE))
-     (when (kw=? s "DELETE") (return TOK_DELETE))
-     (when (kw=? s "CREATE") (return TOK_CREATE))
-     (when (kw=? s "COLUMN") (return TOK_COLUMN))
-     (when (kw=? s "EXISTS") (return TOK_EXISTS))
-     (when (kw=? s "UNIQUE") (return TOK_UNIQUE))
-     (when (kw=? s "ISNULL") (return TOK_ISNULL))
-     (when (kw=? s "ESCAPE") (return TOK_ESCAPE))
-     (when (kw=? s "COMMIT") (return TOK_COMMIT))
-     (when (kw=? s "PRAGMA") (return TOK_PRAGMA))
-     (when (kw=? s "VACUUM") (return TOK_VACUUM))
-     (when (kw=? s "GROUPS") (return TOK_GROUPS))
-     (when (kw=? s "BEFORE") (return TOK_BEFORE))
-     (when (kw=? s "ATTACH") (return TOK_ATTACH))
-     (when (kw=? s "DETACH") (return TOK_DETACH))
-     (when (kw=? s "RENAME") (return TOK_RENAME))
-     TOK_IDENT]
-    [(= n 7)
-     (when (kw=? s "NATURAL") (return TOK_NATURAL))
-     (when (kw=? s "DEFAULT") (return TOK_DEFAULT))
-     (when (kw=? s "REPLACE") (return TOK_REPLACE))
-     (when (kw=? s "INDEXED") (return TOK_INDEXED))
-     (when (kw=? s "PRIMARY") (return TOK_PRIMARY))
-     (when (kw=? s "FOREIGN") (return TOK_FOREIGN))
-     (when (kw=? s "COLLATE") (return TOK_COLLATE))
-     (when (kw=? s "NOTNULL") (return TOK_NOTNULL))
-     (when (kw=? s "BETWEEN") (return TOK_BETWEEN))
-     (when (kw=? s "RELEASE") (return TOK_RELEASE))
-     (when (kw=? s "EXPLAIN") (return TOK_EXPLAIN))
-     (when (kw=? s "NOTHING") (return TOK_NOTHING))
-     (when (kw=? s "CURRENT") (return TOK_CURRENT))
-     (when (kw=? s "TRIGGER") (return TOK_TRIGGER))
-     TOK_IDENT]
-    [(= n 8)
-     (when (kw=? s "DISTINCT") (return TOK_DISTINCT))
-     (when (kw=? s "ROLLBACK") (return TOK_ROLLBACK))
-     (when (kw=? s "DEFERRED") (return TOK_DEFERRED))
-     (when (kw=? s "READONLY") (return TOK_READONLY))
-     (when (kw=? s "CONFLICT") (return TOK_CONFLICT))
-     (when (kw=? s "DATABASE") (return TOK_DATABASE))
-     TOK_IDENT]
-    [(= n 9)
-     (when (kw=? s "INTERSECT") (return TOK_INTERSECT))
-     (when (kw=? s "RECURSIVE") (return TOK_RECURSIVE))
-     (when (kw=? s "IMMEDIATE") (return TOK_IMMEDIATE))
-     (when (kw=? s "EXCLUSIVE") (return TOK_EXCLUSIVE))
-     (when (kw=? s "SAVEPOINT") (return TOK_SAVEPOINT))
-     (when (kw=? s "RETURNING") (return TOK_RETURNING))
-     (when (kw=? s "PARTITION") (return TOK_PARTITION))
-     (when (kw=? s "UNBOUNDED") (return TOK_UNBOUNDED))
-     (when (kw=? s "PRECEDING") (return TOK_PRECEDING))
-     (when (kw=? s "FOLLOWING") (return TOK_FOLLOWING))
-     (when (kw=? s "TEMPORARY") (return TOK_TEMP))
-     TOK_IDENT]
-    [(= n 10)
-     (when (kw=? s "REFERENCES") (return TOK_REFERENCES))
-     (when (kw=? s "CONSTRAINT") (return TOK_CONSTRAINT))
-     (when (kw=? s "CONCURRENT") (return TOK_CONCURRENT))
-     TOK_IDENT]
-    [(= n 11)
-     (when (kw=? s "TRANSACTION") (return TOK_TRANSACTION))
-     TOK_IDENT]
-    [(= n 13)
-     (when (kw=? s "AUTOINCREMENT") (return TOK_AUTOINCREMENT))
-     TOK_IDENT]
+  (slice-match-ci s n
+    ["AS" TOK_AS] ["ON" TOK_ON] ["BY" TOK_BY] ["OR" TOK_OR] ["IF" TOK_IF]
+    ["IS" TOK_IS] ["IN" TOK_IN] ["TO" TOK_TO] ["DO" TOK_DO] ["OF" TOK_OF]
+    ["ALL" TOK_ALL] ["ASC" TOK_ASC] ["SET" TOK_SET] ["ADD" TOK_ADD] ["NOT" TOK_NOT]
+    ["KEY" TOK_KEY] ["AND" TOK_AND] ["END" TOK_END] ["ROW" TOK_ROW] ["FOR" TOK_FOR]
+    ["FROM" TOK_FROM] ["JOIN" TOK_JOIN] ["LEFT" TOK_LEFT] ["DESC" TOK_DESC]
+    ["LAST" TOK_LAST] ["WITH" TOK_WITH] ["INTO" TOK_INTO] ["DROP" TOK_DROP]
+    ["NULL" TOK_NULL] ["LIKE" TOK_LIKE] ["GLOB" TOK_GLOB] ["CASE" TOK_CASE]
+    ["WHEN" TOK_WHEN] ["THEN" TOK_THEN] ["ELSE" TOK_ELSE] ["CAST" TOK_CAST]
+    ["TRUE" TOK_TRUE] ["PLAN" TOK_PLAN] ["OVER" TOK_OVER] ["ROWS" TOK_ROWS]
+    ["EACH" TOK_EACH] ["FAIL" TOK_FAIL] ["TEMP" TOK_TEMP] ["VIEW" TOK_VIEW]
+    ["WHERE" TOK_WHERE] ["INNER" TOK_INNER] ["OUTER" TOK_OUTER] ["CROSS" TOK_CROSS]
+    ["USING" TOK_USING] ["GROUP" TOK_GROUP] ["ORDER" TOK_ORDER] ["NULLS" TOK_NULLS]
+    ["FIRST" TOK_FIRST] ["LIMIT" TOK_LIMIT] ["UNION" TOK_UNION] ["ABORT" TOK_ABORT]
+    ["TABLE" TOK_TABLE] ["ALTER" TOK_ALTER] ["INDEX" TOK_INDEX] ["CHECK" TOK_CHECK]
+    ["FALSE" TOK_FALSE] ["BEGIN" TOK_BEGIN] ["QUERY" TOK_QUERY] ["RANGE" TOK_RANGE]
+    ["AFTER" TOK_AFTER] ["RAISE" TOK_RAISE]
+    ["SELECT" TOK_SELECT] ["HAVING" TOK_HAVING] ["OFFSET" TOK_OFFSET]
+    ["EXCEPT" TOK_EXCEPT] ["INSERT" TOK_INSERT] ["VALUES" TOK_VALUES]
+    ["IGNORE" TOK_IGNORE] ["UPDATE" TOK_UPDATE] ["DELETE" TOK_DELETE]
+    ["CREATE" TOK_CREATE] ["COLUMN" TOK_COLUMN] ["EXISTS" TOK_EXISTS]
+    ["UNIQUE" TOK_UNIQUE] ["ISNULL" TOK_ISNULL] ["ESCAPE" TOK_ESCAPE]
+    ["COMMIT" TOK_COMMIT] ["PRAGMA" TOK_PRAGMA] ["VACUUM" TOK_VACUUM]
+    ["GROUPS" TOK_GROUPS] ["BEFORE" TOK_BEFORE] ["ATTACH" TOK_ATTACH]
+    ["DETACH" TOK_DETACH] ["RENAME" TOK_RENAME]
+    ["NATURAL" TOK_NATURAL] ["DEFAULT" TOK_DEFAULT] ["REPLACE" TOK_REPLACE]
+    ["INDEXED" TOK_INDEXED] ["PRIMARY" TOK_PRIMARY] ["FOREIGN" TOK_FOREIGN]
+    ["COLLATE" TOK_COLLATE] ["NOTNULL" TOK_NOTNULL] ["BETWEEN" TOK_BETWEEN]
+    ["RELEASE" TOK_RELEASE] ["EXPLAIN" TOK_EXPLAIN] ["NOTHING" TOK_NOTHING]
+    ["CURRENT" TOK_CURRENT] ["TRIGGER" TOK_TRIGGER]
+    ["DISTINCT" TOK_DISTINCT] ["ROLLBACK" TOK_ROLLBACK] ["DEFERRED" TOK_DEFERRED]
+    ["READONLY" TOK_READONLY] ["CONFLICT" TOK_CONFLICT] ["DATABASE" TOK_DATABASE]
+    ["INTERSECT" TOK_INTERSECT] ["RECURSIVE" TOK_RECURSIVE] ["IMMEDIATE" TOK_IMMEDIATE]
+    ["EXCLUSIVE" TOK_EXCLUSIVE] ["SAVEPOINT" TOK_SAVEPOINT] ["RETURNING" TOK_RETURNING]
+    ["PARTITION" TOK_PARTITION] ["UNBOUNDED" TOK_UNBOUNDED] ["PRECEDING" TOK_PRECEDING]
+    ["FOLLOWING" TOK_FOLLOWING] ["TEMPORARY" TOK_TEMP]
+    ["REFERENCES" TOK_REFERENCES] ["CONSTRAINT" TOK_CONSTRAINT] ["CONCURRENT" TOK_CONCURRENT]
+    ["TRANSACTION" TOK_TRANSACTION]
+    ["AUTOINCREMENT" TOK_AUTOINCREMENT]
     [else TOK_IDENT]))
 
 ;; ============================================================================

@@ -8,8 +8,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::explore::describe::{authored, comment, derived, signature};
 use crate::explore::fingerprint::{content_key, Function, EXACT_TOKENS};
-use crate::explore::index::{in_parallel, DefId, Kind};
+use crate::explore::index::{DefId, Kind};
 use crate::explore::workspace::{Visibility, Workspace};
+use crate::parallel::in_parallel;
 
 const STOP: &str = "a an and any are as at does some something thing be by do does each else for from given has have if \
     in into is it its of on one or out that the their then there this to up when where whether which with";
