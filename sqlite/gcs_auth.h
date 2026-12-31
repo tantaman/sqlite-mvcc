@@ -7,7 +7,7 @@
  *   3. ADC JSON (`GOOGLE_APPLICATION_CREDENTIALS` or `~/.config/gcloud/application_default_credentials.json`)
  *      supporting both `authorized_user` (refresh_token) and `service_account` (RS256 JWT via dlopen libcrypto)
  *   4. GCE / Cloud Run / GKE metadata server (`GCE_METADATA_HOST` or `metadata.google.internal`)
- *   5. Optional GCS HMAC SigV4 fallback (`GCS_HMAC_KEY_ID` + `GCS_HMAC_SECRET`)
+ *   5. Optional GCS HMAC GOOG4-HMAC-SHA256 fallback (`GCS_HMAC_KEY_ID` + `GCS_HMAC_SECRET`)
  *   6. `auth=none` for public buckets and local emulators (`fake-gcs-server`)
  *
  * All network token refreshes execute on a dedicated background helper thread so
@@ -69,7 +69,7 @@ void gcs_auth_destroy(GcsAuthProvider *p);
 /* Returns the resolved concrete mode (never GCS_AUTH_AUTO). */
 GcsAuthMode gcs_auth_resolved_mode(const GcsAuthProvider *p);
 
-/* Non-zero if requests should be signed with AWS SigV4 HMAC instead of Bearer auth. */
+/* Non-zero if requests should be signed with GCS HMAC (`GOOG4-HMAC-SHA256`) instead of Bearer auth. */
 int gcs_auth_uses_hmac(const GcsAuthProvider *p);
 
 /* Non-zero if no Authorization header should be sent (`auth=none`). */

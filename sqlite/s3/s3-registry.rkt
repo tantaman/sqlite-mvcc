@@ -29,6 +29,7 @@
          REQ_TIMER
          OBJ_PAGE_SIZE
          OBJ_MAX_ETAG_LEN
+         GcsClientOpts
          S3ClientKey
          S3CreateBackendClient
          S3DestroyBackendClient
@@ -82,26 +83,29 @@
 (define-const OBJ_MAX_ETAG_LEN : u64 255)
 (define-const TIMER_MAX_SLEEP  : u64 3600000000000)
 
+(define-struct GcsClientOpts #:layout c #:derive (eq)
+  [auth-mode    : Bytes]
+  [bearer-token : Bytes]
+  [token-file   : Bytes]
+  [user-project : Bytes]
+  [adc-path     : Bytes]
+  [meta-host    : Bytes])
+
 (define-struct S3ClientKey #:layout c #:derive (eq)
-  [is-https         : i32]
-  [path-style       : i32]
-  [port             : i32]
-  [is-gcs           : i32]
-  [force-curl       : i32]
-  [host             : Bytes]
-  [host-hdr         : Bytes]
-  [base-path        : Bytes]
-  [bucket           : Bytes]
-  [region           : Bytes]
-  [access-key       : Bytes]
-  [secret-key       : Bytes]
-  [session-token    : Bytes]
-  [gcs-auth-mode    : Bytes]
-  [gcs-bearer-token : Bytes]
-  [gcs-token-file   : Bytes]
-  [gcs-user-project : Bytes]
-  [gcs-adc-path     : Bytes]
-  [gcs-meta-host    : Bytes])
+  [is-https      : i32]
+  [path-style    : i32]
+  [port          : i32]
+  [scheme        : i32]
+  [force-curl    : i32]
+  [host          : Bytes]
+  [host-hdr      : Bytes]
+  [base-path     : Bytes]
+  [bucket        : Bytes]
+  [region        : Bytes]
+  [access-key    : Bytes]
+  [secret-key    : Bytes]
+  [session-token : Bytes]
+  [gcs           : GcsClientOpts])
 
 (define-effect (S3CreateBackendClient [key : (Ref S3ClientKey)]
                                       [out-ops : (Mut u64)]

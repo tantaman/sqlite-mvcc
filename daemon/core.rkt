@@ -856,7 +856,7 @@
             (when (or (= ref-kind DSQL_REF_SNAPSHOT)
                       (and (> (bytes-len ref-name) 0)
                            (not (bytes-eq ref-name (bytes-lit "main")))))
-              (return (resolve-err 400 (bytes-lit "branches and snapshots require an s3:// or mem:// backend"))))
+              (return (resolve-err 400 (bytes-lit "branches and snapshots require an s3://, gs://, or mem:// backend"))))
             (return (ResolvedTarget #t #f 200 DSQL_REF_BRANCH
                                     (bytes-lit "default") (bytes-empty)
                                     (let-view ([u (field cfg single-db-uri)]) (bytes-clone u))
@@ -884,7 +884,7 @@
         (when (or (= ref-kind DSQL_REF_SNAPSHOT)
                   (and (> (bytes-len ref-name) 0)
                        (not (bytes-eq ref-name (bytes-lit "main")))))
-          (return (resolve-err 400 (bytes-lit "branches and snapshots require an s3:// or mem:// backend"))))
+          (return (resolve-err 400 (bytes-lit "branches and snapshots require an s3://, gs://, or mem:// backend"))))
         (let ([path (bytes-with-cap 256)])
           (let-view ([dd (field cfg data-dir)]) (bytes-append! path dd))
           (bytes-push! path 47) ;; '/'

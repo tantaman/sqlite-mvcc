@@ -149,6 +149,39 @@
                 (bytes->string/utf-8 (slice->cstr-bstr au 1024))
                 "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"))
 
+    ;; Native GCS GOOG4-HMAC-SHA256 signing (default region "auto", signs x-goog-if-generation-match & x-goog-user-project)
+    (let ()
+      (define-values (m ml)     (bstr->slice #"PUT"))
+      (define-values (u ul)     (bstr->slice #"/test-bucket/meta/head"))
+      (define-values (q ql)     (bstr->slice #""))
+      (define-values (h hl)     (bstr->slice #"storage.googleapis.com"))
+      (define-values (r rl)     (bstr->slice #""))
+      (define-values (ak akl)   (bstr->slice #"GOOG1TESTKEY"))
+      (define-values (sk skl)   (bstr->slice #"testsecret123"))
+      (define-values (rg rgl)   (bstr->slice #"bytes=0-8"))
+      (define-values (inm inml) (bstr->slice #"\"e1\""))
+      (define-values (gm gml)   (bstr->slice #"42"))
+      (define-values (up upl)   (bstr->slice #"proj-1"))
+      (define-values (bd bdl)   (bstr->slice #"hello gcs"))
+      (define-values (dt dtl)   (bstr->slice #"20260401T120000Z"))
+      (define ph (make-u8-slice 65))
+      (define au (make-u8-slice 1024))
+      (define rc (s3-goog4-sign-into! m ml u ul q ql h hl r rl ak akl sk skl
+                                      rg rgl inm inml gm gml up upl bd bdl dt dtl ph 65 au 1024))
+      (check-eq "GOOG4 PUT rc == 1" rc 1)
+      (check-eq "GOOG4 PUT payload hash"
+                (bytes->string/utf-8 (slice->cstr-bstr ph 65))
+                "e9a788a8050dc96ec5da22a3086c3ff337d83a1bf6271d9e44487dae28d95dca")
+      (check-eq "GOOG4 PUT Authorization header (default region auto, zero x-amz-*)"
+                (bytes->string/utf-8 (slice->cstr-bstr au 1024))
+                "GOOG4-HMAC-SHA256 Credential=GOOG1TESTKEY/20260401/auto/storage/goog4_request, SignedHeaders=host;if-none-match;range;x-goog-content-sha256;x-goog-date;x-goog-if-generation-match;x-goog-user-project, Signature=514fd36bda42aca74d1b8f1554ef48cc0eab58663a244e214318a009fcfc84c1")
+      ;; Anonymous returns 0 and empty Authorization
+      (define-values (e0 l0) (bstr->slice #""))
+      (define rc-anon (s3-goog4-sign-into! m ml u ul q ql h hl r rl e0 l0 sk skl
+                                           rg rgl inm inml gm gml up upl bd bdl dt dtl ph 65 au 1024))
+      (check-eq "GOOG4 anonymous rc == 0" rc-anon 0)
+      (check-eq "GOOG4 anonymous empty auth" (bytes->string/utf-8 (slice->cstr-bstr au 1024)) ""))
+
     (printf "\n=== 3. HTTP/1.1 Response & Chunked Parser (Trickle + Adversarial) ===\n")
     ;; Byte-by-byte trickle of 100 Continue + 200 OK chunked with trailer
     (let ()

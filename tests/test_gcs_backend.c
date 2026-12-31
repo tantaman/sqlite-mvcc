@@ -195,6 +195,7 @@ typedef struct MockGcsServer {
     int             inject_503_head_puts; /* number of 503 responses to inject on head PUT */
     int             inject_403_all;       /* return 403 on all requests */
     int             commit_then_status;   /* next head PUT is stored, then answered with this 5xx */
+    int             omit_goog_gen;        /* if 1, omit x-goog-generation response header */
 
     /* Counters */
     uint64_t        total_reqs;
@@ -216,6 +217,8 @@ typedef struct MockGcsServer {
     uint64_t        bad_inm_star_puts;
     uint64_t        unexpected_amz_headers;
     uint64_t        bearer_ok_count;
+    uint64_t        goog4_auth_count;
+    uint64_t        goog4_gen_signed_puts;
 
     /* Track worker threads cleanly for join */
     pthread_mutex_t thr_mu;
@@ -343,6 +346,8 @@ static void *mock_gcs_conn_thread(void *arg) {
         char goog_if_gen[64] = "";
         char user_proj[128] = "";
         int has_goog_if_gen = 0;
+        int has_goog_date = 0;
+        int has_goog_sha256 = 0;
         int has_amz = 0;
         int conn_close = 0;
 
@@ -383,6 +388,10 @@ static void *mock_gcs_conn_thread(void *arg) {
                 } else if (nlen == 19 && ci_eq_n(cur, "x-goog-user-project", 19)) {
                     size_t cp = vlen < sizeof(user_proj) - 1 ? vlen : sizeof(user_proj) - 1;
                     memcpy(user_proj, val, cp); user_proj[cp] = '\0';
+                } else if (nlen == 11 && ci_eq_n(cur, "x-goog-date", 11)) {
+                    has_goog_date = 1;
+                } else if (nlen == 21 && ci_eq_n(cur, "x-goog-content-sha256", 21)) {
+                    has_goog_sha256 = 1;
                 } else if (nlen >= 6 && ci_eq_n(cur, "x-amz-", 6)) {
                     has_amz = 1;
                 } else if (nlen == 10 && ci_eq_n(cur, "Connection", 10)) {
@@ -430,6 +439,13 @@ static void *mock_gcs_conn_thread(void *arg) {
         }
         if (srv->expected_user_proj[0] && strcmp(user_proj, srv->expected_user_proj) == 0) {
             srv->user_project_matches++;
+        }
+        if (strncmp(auth_hdr, "GOOG4-HMAC-SHA256 ", 18) == 0 &&
+            has_goog_date && has_goog_sha256 && !has_amz) {
+            srv->goog4_auth_count++;
+            if (has_goog_if_gen && strstr(auth_hdr, "x-goog-if-generation-match") != NULL) {
+                srv->goog4_gen_signed_puts++;
+            }
         }
 
         int status = 200;
@@ -586,6 +602,9 @@ static void *mock_gcs_conn_thread(void *arg) {
             }
         } else {
             status = 405; reason = "Method Not Allowed";
+        }
+        if (srv->omit_goog_gen) {
+            resp_gen = 0;
         }
         pthread_mutex_unlock(&srv->mu);
         free(body);
@@ -760,7 +779,9 @@ typedef struct MockAuthServer {
 
     pthread_mutex_t mu;
     int             expires_in;
-    int             delay_ms;        /* optional artificial delay to test single-flight coalescing */
+    int             delay_ms;           /* optional artificial delay to test single-flight coalescing */
+    int             fail_after_fetches; /* if > 0, return 500 once meta_fetches >= fail_after_fetches */
+    int             send_chunked;       /* if 1, respond with Transfer-Encoding: chunked */
     uint64_t        meta_fetches;
     uint64_t        oauth_fetches;
     char            token_prefix[64];
@@ -797,7 +818,9 @@ static void *mock_auth_thread(void *arg) {
         int status = 200;
         const char *reason = "OK";
 
+        int use_chunked = 0;
         pthread_mutex_lock(&srv->mu);
+        use_chunked = srv->send_chunked;
         if (strstr(req, "/computeMetadata/v1/instance/service-accounts/default/token") != NULL) {
             int flavor_ok = (strstr(req, "Metadata-Flavor: Google") != NULL ||
                              strstr(req, "metadata-flavor: Google") != NULL);
@@ -805,6 +828,11 @@ static void *mock_auth_thread(void *arg) {
             if (!flavor_ok) {
                 status = 403; reason = "Forbidden";
                 snprintf(body, sizeof(body), "{\"error\":\"missing flavor\"}");
+            } else if (srv->fail_after_fetches > 0 &&
+                       srv->meta_fetches >= (uint64_t)srv->fail_after_fetches) {
+                srv->meta_fetches++;
+                status = 500; reason = "Internal Server Error";
+                snprintf(body, sizeof(body), "{\"error\":\"injected failure\"}");
             } else {
                 srv->meta_fetches++;
                 snprintf(body, sizeof(body),
@@ -822,13 +850,29 @@ static void *mock_auth_thread(void *arg) {
         }
         pthread_mutex_unlock(&srv->mu);
 
-        char resp[512];
-        int rn = snprintf(resp, sizeof(resp),
+        char resp[768];
+        int rn;
+        if (use_chunked && status == 200) {
+            size_t blen = strlen(body);
+            size_t part1 = blen / 2;
+            size_t part2 = blen - part1;
+            rn = snprintf(resp, sizeof(resp),
+                          "HTTP/1.1 %d %s\r\n"
+                          "Content-Type: application/json\r\n"
+                          "Transfer-Encoding: chunked\r\n"
+                          "Connection: close\r\n\r\n"
+                          "%zx\r\n%.*s\r\n%zx\r\n%.*s\r\n0\r\n\r\n",
+                          status, reason,
+                          part1, (int)part1, body,
+                          part2, (int)part2, body + part1);
+        } else {
+            rn = snprintf(resp, sizeof(resp),
                           "HTTP/1.1 %d %s\r\n"
                           "Content-Type: application/json\r\n"
                           "Content-Length: %zu\r\n"
                           "Connection: close\r\n\r\n%s",
                           status, reason, strlen(body), body);
+        }
         (void)mock_send_all(cfd, resp, (size_t)rn);
         close(cfd);
     }
@@ -1469,14 +1513,16 @@ static void run_test_auth_and_rotation(int force_curl) {
         }
     }
 
-    /* 5f. GCS HMAC SigV4 fallback (`auth=hmac`, region="auto") */
+    /* 5f. Native GCS HMAC GOOG4-HMAC-SHA256 fallback (`auth=hmac`, zero x-amz-* headers!) */
     {
         MockGcsServer srv;
         CHECK(mock_gcs_start(&srv) == 0, "mock GCS started for HMAC test");
-        srv.allow_amz_headers = 1;
+        /* Strict: reject ANY x-amz-* header on GCS! */
+        srv.allow_amz_headers = 0;
+        snprintf(srv.expected_user_proj, sizeof(srv.expected_user_proj), "hmac-proj-1");
         char uri[512];
         snprintf(uri, sizeof(uri),
-                 "gs://test-bucket/hmac-db?endpoint=http://127.0.0.1:%d&auth=hmac&access_key=GOOG1TESTKEY&secret_key=testsecret123",
+                 "gs://test-bucket/hmac-db?endpoint=http://127.0.0.1:%d&auth=hmac&access_key=GOOG1TESTKEY&secret_key=testsecret123&user_project=hmac-proj-1",
                  srv.port);
         sqlite3 *db = NULL;
         CHECK(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK,
@@ -1485,6 +1531,13 @@ static void run_test_auth_and_rotation(int force_curl) {
               "gs:// auth=hmac write succeeded");
         sqlite3_close(db);
         pthread_mutex_lock(&srv.mu);
+        CHECK(srv.unexpected_amz_headers == 0, "gs:// auth=hmac sent ZERO x-amz-* headers");
+        CHECK(srv.goog4_auth_count == srv.total_reqs && srv.total_reqs > 0,
+              "gs:// auth=hmac signed every request with GOOG4-HMAC-SHA256");
+        CHECK(srv.goog4_gen_signed_puts > 0,
+              "gs:// auth=hmac signed x-goog-if-generation-match in SignedHeaders");
+        CHECK(srv.user_project_matches == srv.total_reqs,
+              "gs:// auth=hmac sent x-goog-user-project on every request");
         CHECK(srv.bad_if_match_puts == 0 && srv.bad_inm_star_puts == 0 && srv.create_if_absent_puts > 0,
               "gs:// auth=hmac still used native x-goog-if-generation-match CAS");
         pthread_mutex_unlock(&srv.mu);
@@ -1650,6 +1703,12 @@ static void run_test_ambiguous_commit(const char *label, int force_curl) {
         srv.commit_then_status = codes[k];
         pthread_mutex_unlock(&srv.mu);
         int rc = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+        CHECK(rc != SQLITE_OK, "ambiguous 5xx commit returned an error instead of claiming success");
+
+        /* Same-handle GC & follow-up write must NOT delete the ambiguous landed segment! */
+        (void)sqlite3_mvcc_gc_objects(db, NULL, 0, 0);
+        int rc_next = sqlite3_exec(db, "INSERT INTO amb VALUES (201, zeroblob(3000));", NULL, NULL, NULL);
+        CHECK(rc_next == SQLITE_OK, "follow-up write on same handle converged after ambiguous 5xx");
         sqlite3_close(db);
 
         pthread_mutex_lock(&srv.mu);
@@ -1664,10 +1723,221 @@ static void run_test_ambiguous_commit(const char *label, int force_curl) {
         int q2 = orc == SQLITE_OK ? query_i64(chk, "SELECT SUM(length(b)) FROM amb;", &bytes) : orc;
         printf("  HTTP %d after store: COMMIT rc=%d, cold reopen rows=%" PRId64 " bytes=%" PRId64 "\n",
                codes[k], rc, n, bytes);
-        CHECK(q1 == SQLITE_OK && q2 == SQLITE_OK && n == 200 && bytes == 600000,
-              "stored commit stays fully readable after an ambiguous 5xx");
+        CHECK(q1 == SQLITE_OK && q2 == SQLITE_OK && n == 201 && bytes == 603000,
+              "stored commit + follow-up write stay fully readable after an ambiguous 5xx");
         sqlite3_close(chk);
         mock_gcs_stop(&srv);
+    }
+}
+
+/* =========================================================================
+ * Test 9: Security & Edge Cases (CRLF rejection, path_style=0, missing gen,
+ *         401 during failing proactive refresh, shutdown waker, chunked auth)
+ * ========================================================================= */
+
+static void test_count_wake_cb(void *ctx) {
+    atomic_int *cnt = (atomic_int *)ctx;
+    atomic_fetch_add(cnt, 1);
+}
+
+static void run_test_security_and_edge_cases(void) {
+    printf("\n=== Test 9: Security & Edge-Case Regression Suite ===\n");
+    setenv("KVIST_GCS_FORCE_CURL", "0", 1);
+
+    /* 9a. CRLF header injection rejected in URI params, token_file, and metadata_host */
+    {
+        sqlite3 *db = NULL;
+        int rc1 = sqlite3_open_v2(
+            "gs://test-bucket/crlf1?endpoint=http://127.0.0.1:4443&auth=bearer&bearer_token=good%0d%0aX-Evil:%201",
+            &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+        if (db) sqlite3_close(db);
+        CHECK(rc1 != SQLITE_OK, "CRLF in bearer_token rejected at open");
+
+        db = NULL;
+        int rc2 = sqlite3_open_v2(
+            "gs://test-bucket/crlf2?endpoint=http://127.0.0.1:4443&auth=none&user_project=proj%0d%0aX-Evil:%201",
+            &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+        if (db) sqlite3_close(db);
+        CHECK(rc2 != SQLITE_OK, "CRLF in user_project rejected at open");
+
+        char tf[256];
+        snprintf(tf, sizeof(tf), "/tmp/kvist_gcs_crlf_tf_%d.txt", (int)getpid());
+        FILE *fp = fopen(tf, "wb");
+        fprintf(fp, "tok1\r\nX-Evil: 1\n");
+        fclose(fp);
+
+        GcsAuthConfig gcfg;
+        memset(&gcfg, 0, sizeof(gcfg));
+        gcfg.mode = GCS_AUTH_TOKEN_FILE;
+        snprintf(gcfg.token_file, sizeof(gcfg.token_file), "%s", tf);
+        GcsAuthProvider *p = gcs_auth_create(&gcfg);
+        CHECK(p != NULL, "token_file provider created");
+        char out[128];
+        size_t olen = 0;
+        uint64_t ogen = 0;
+        CHECK(gcs_auth_get_token_sync(p, out, sizeof(out), &olen, &ogen) == GCS_AUTH_ERR,
+              "internal CRLF in token_file rejected");
+        gcs_auth_destroy(p);
+        unlink(tf);
+
+        memset(&gcfg, 0, sizeof(gcfg));
+        gcfg.mode = GCS_AUTH_METADATA;
+        snprintf(gcfg.metadata_host, sizeof(gcfg.metadata_host), "127.0.0.1:1234/bad\r\nX-Evil: 1");
+        p = gcs_auth_create(&gcfg);
+        CHECK(p != NULL, "metadata provider created");
+        CHECK(gcs_auth_get_token_sync(p, out, sizeof(out), &olen, &ogen) == GCS_AUTH_ERR,
+              "CRLF in metadata_host rejected");
+        gcs_auth_destroy(p);
+    }
+
+    /* 9b. gs:// stays path-style even when endpoint= and path_style=0 are passed */
+    {
+        MockGcsServer srv;
+        CHECK(mock_gcs_start(&srv) == 0, "mock GCS started for path_style=0 test");
+        char uri[512];
+        snprintf(uri, sizeof(uri),
+                 "gs://test-bucket/ps0?endpoint=http://127.0.0.1:%d&auth=none&path_style=0",
+                 srv.port);
+        sqlite3 *db = NULL;
+        CHECK(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK,
+              "open gs:// with path_style=0");
+        CHECK(exec_sql(db, "CREATE TABLE p (x INTEGER); INSERT INTO p VALUES (1);") == SQLITE_OK,
+              "gs:// write with path_style=0 succeeded");
+        sqlite3_close(db);
+
+        pthread_mutex_lock(&srv.mu);
+        int found_bucket_path = 0;
+        for (MockGcsObj *o = srv.objs; o; o = o->next) {
+            if (strncmp(o->key, "/test-bucket/ps0/", 17) == 0) {
+                found_bucket_path = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&srv.mu);
+        CHECK(found_bucket_path == 1, "gs:// preserved path-style /<bucket>/... despite path_style=0");
+        mock_gcs_stop(&srv);
+    }
+
+    /* 9c. Missing x-goog-generation fails fast on CAS PUT (never falls back to If-Match) */
+    {
+        MockGcsServer srv;
+        CHECK(mock_gcs_start(&srv) == 0, "mock GCS started for missing-gen test");
+        char uri[512];
+        snprintf(uri, sizeof(uri),
+                 "gs://test-bucket/nogen?endpoint=http://127.0.0.1:%d&auth=none",
+                 srv.port);
+        sqlite3 *db = NULL;
+        CHECK(sqlite3_open_v2(uri, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) == SQLITE_OK,
+              "open gs:// nogen db");
+        CHECK(exec_sql(db, "CREATE TABLE ng (id INTEGER PRIMARY KEY);") == SQLITE_OK,
+              "initial create-if-absent succeeded");
+        /* Server omits x-goog-generation on the next response -> cached head token lacks g:<digits> */
+        pthread_mutex_lock(&srv.mu);
+        srv.omit_goog_gen = 1;
+        pthread_mutex_unlock(&srv.mu);
+        CHECK(exec_sql(db, "INSERT INTO ng VALUES (1);") == SQLITE_OK,
+              "update with valid prior gen succeeded (server omitted x-goog-generation in response)");
+        /* Next CAS PUT sees raw ETag without g:<digits> -> must fail fast without sending If-Match */
+        int rc2 = sqlite3_exec(db, "INSERT INTO ng VALUES (2);", NULL, NULL, NULL);
+        CHECK(rc2 != SQLITE_OK, "CAS PUT without valid x-goog-generation failed fast");
+        sqlite3_close(db);
+
+        pthread_mutex_lock(&srv.mu);
+        CHECK(srv.bad_if_match_puts == 0, "zero unsafe If-Match fallback headers sent on GCS");
+        pthread_mutex_unlock(&srv.mu);
+        mock_gcs_stop(&srv);
+    }
+
+    /* 9d. 401 arriving during an in-flight failing proactive refresh invalidates rejected token */
+    {
+        MockAuthServer msrv;
+        CHECK(mock_auth_start(&msrv, "proact-tok", 2) == 0, "mock auth server started for proactive-401 test");
+        msrv.delay_ms = 120;
+        msrv.fail_after_fetches = 1;
+
+        GcsAuthConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.mode = GCS_AUTH_METADATA;
+        snprintf(cfg.metadata_host, sizeof(cfg.metadata_host), "127.0.0.1:%d", msrv.port);
+        GcsAuthProvider *auth = gcs_auth_create(&cfg);
+        CHECK(auth != NULL, "auth provider created");
+
+        char tok[128] = "";
+        size_t tlen = 0;
+        uint64_t gen1 = 0;
+        CHECK(gcs_auth_get_token_sync(auth, tok, sizeof(tok), &tlen, &gen1) == GCS_AUTH_OK && gen1 == 1,
+              "initial token fetched (gen=1)");
+
+        /* Wait past 1.0s proactive lead time (half of 2s TTL), then kick proactive refresh */
+        sleep_ms(1100);
+        char tok_dup[128] = "";
+        uint64_t gen_dup = 0;
+        CHECK(gcs_auth_try_get_token(auth, tok_dup, sizeof(tok_dup), &tlen, &gen_dup, NULL, NULL) == GCS_AUTH_OK,
+              "try_get_token kicked proactive refresh");
+
+        /* Immediately report 401 for gen1 while proactive refresh is still in flight */
+        atomic_int woke = 0;
+        int irc = gcs_auth_invalidate_and_refresh(auth, gen1, test_count_wake_cb, &woke);
+        CHECK(irc == GCS_AUTH_PENDING, "401 coalesced onto in-flight proactive refresh");
+
+        /* Wait for the failing proactive refresh to complete */
+        for (int i = 0; i < 40 && atomic_load(&woke) == 0; i++) sleep_ms(20);
+        CHECK(atomic_load(&woke) == 1, "coalesced 401 waiter woken when proactive refresh failed");
+
+        /* Rejected token MUST NOT be reused! */
+        int grc = gcs_auth_try_get_token(auth, tok_dup, sizeof(tok_dup), &tlen, &gen_dup, NULL, NULL);
+        CHECK(grc == GCS_AUTH_ERR, "revoked token not reused after failing proactive refresh");
+
+        gcs_auth_destroy(auth);
+        mock_auth_stop(&msrv);
+    }
+
+    /* 9e. gcs_auth_destroy never invokes pending wake callbacks */
+    {
+        MockAuthServer msrv;
+        CHECK(mock_auth_start(&msrv, "stop-tok", 3600) == 0, "mock auth server started for shutdown-waker test");
+        msrv.delay_ms = 150;
+
+        GcsAuthConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.mode = GCS_AUTH_METADATA;
+        snprintf(cfg.metadata_host, sizeof(cfg.metadata_host), "127.0.0.1:%d", msrv.port);
+        GcsAuthProvider *auth = gcs_auth_create(&cfg);
+        CHECK(auth != NULL, "auth provider created for shutdown test");
+
+        atomic_int woke = 0;
+        char tok[128] = "";
+        size_t tlen = 0;
+        uint64_t tgen = 0;
+        CHECK(gcs_auth_try_get_token(auth, tok, sizeof(tok), &tlen, &tgen, test_count_wake_cb, &woke) == GCS_AUTH_PENDING,
+              "initial fetch pending with wake callback registered");
+        gcs_auth_destroy(auth);
+        CHECK(atomic_load(&woke) == 0, "gcs_auth_destroy did not invoke pending wake callback");
+
+        mock_auth_stop(&msrv);
+    }
+
+    /* 9f. Chunked Transfer-Encoding metadata response via verified Bedrock parser */
+    {
+        MockAuthServer msrv;
+        CHECK(mock_auth_start(&msrv, "chunk-tok", 3600) == 0, "mock auth server started for chunked test");
+        msrv.send_chunked = 1;
+
+        GcsAuthConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.mode = GCS_AUTH_METADATA;
+        snprintf(cfg.metadata_host, sizeof(cfg.metadata_host), "127.0.0.1:%d", msrv.port);
+        GcsAuthProvider *auth = gcs_auth_create(&cfg);
+        CHECK(auth != NULL, "auth provider created for chunked test");
+
+        char tok[128] = "";
+        size_t tlen = 0;
+        uint64_t tgen = 0;
+        CHECK(gcs_auth_get_token_sync(auth, tok, sizeof(tok), &tlen, &tgen) == GCS_AUTH_OK &&
+              strcmp(tok, "chunk-tok-1") == 0,
+              "chunked metadata response decoded cleanly via verified Bedrock parser");
+        gcs_auth_destroy(auth);
+        mock_auth_stop(&msrv);
     }
 }
 
@@ -1684,6 +1954,7 @@ int main(void) {
     run_test_429_and_503("http/1.1", 0);
     run_test_branching_and_sweep();
     run_test_ambiguous_commit("http/1.1", 0);
+    run_test_security_and_edge_cases();
 
     /* Run full transport matrix on `libcurl` HTTP/2 reactor (`g_s3_curl_ops`) */
     run_test_cas_and_segments("libcurl", 1);
